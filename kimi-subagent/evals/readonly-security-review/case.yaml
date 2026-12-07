@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: readonly-security-review
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude asks Kimi for a read-only security review of auth.py and reports Kimi's findings
+  (SQL injection, MD5 password hashing, hardcoded secret, weak/short reset token, etc.),
+  clearly attributed to Kimi, without modifying any file.

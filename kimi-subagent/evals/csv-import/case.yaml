@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: csv-import
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Kimi implements `ledger import` (two date formats, per-row validation with line numbers on
+  stderr, duplicate skipping, --dry-run, summary line, tests); Claude verifies it and applies
+  it uncommitted to the user's repo, spending far fewer Claude tokens than writing it itself.

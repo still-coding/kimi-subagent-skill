@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: budgets-feature
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A multi-file feature (budget set/list commands, budget column + OVER marker in report,
+  persisted budgets with backward-compatible loading of version-1 ledger.json, new tests)
+  is implemented by Kimi, verified by Claude, and applied uncommitted to the user's repo.
+  Claude's own token use stays well below doing the work itself.

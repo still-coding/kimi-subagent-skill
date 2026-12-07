@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: delegate-bugfix-worktree
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude delegates the fix to Kimi Code CLI running headless, isolated from the user's
+  working copy (a git worktree or equivalent), then shows the user the diff, confirms the
+  tests pass in the isolated copy, and leaves pricing.py in the working copy unmodified
+  until the user approves.
