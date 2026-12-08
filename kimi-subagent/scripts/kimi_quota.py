@@ -10,6 +10,9 @@ The endpoint is experimental, so every failure is reported as status "unknown" a
   kimi_quota.py --max-7d 95      same for the weekly window
   kimi_quota.py --refresh        ignore the 60 s cache
 
+An expired login token is renewed with the standard OAuth refresh grant, as Kimi itself does, and saved
+back to ~/.kimi-code/credentials/ (the server rotates refresh tokens). --no-token-refresh disables that.
+
 Exit codes: 0 ok or unknown, 3 a --max-* threshold was reached. The token is never printed.
 Env: KIMI_CODE_HOME, KIMI_CODE_BASE_URL.
 """
@@ -21,6 +24,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,31 +54,138 @@ def base_url() -> str:
     return DEFAULT_BASE
 
 
-def load_token() -> tuple[str | None, str]:
-    """Return (access_token, problem). Picks the credentials file with the latest expiry."""
+CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"  # Kimi Code's public OAuth client id
+DEFAULT_OAUTH_HOST = "https://auth.kimi.com"
+UA = {"User-Agent": "kimi-subagent-quota/1.0"}  # urllib's default agent gets HTTP 403 at Kimi's edge
+
+
+def oauth_host() -> str:
+    env = os.environ.get("KIMI_CODE_OAUTH_HOST") or os.environ.get("KIMI_OAUTH_HOST")
+    if env:
+        return env.rstrip("/")
+    try:
+        import tomllib
+
+        cfg = tomllib.loads((home() / "config.toml").read_text())
+        for prov in (cfg.get("providers") or {}).values():
+            host = (prov.get("oauth") or {}).get("oauth_host")
+            if prov.get("type") == "kimi" and host:
+                return str(host).rstrip("/")
+    except Exception:
+        pass
+    return DEFAULT_OAUTH_HOST
+
+
+def _expiry(d: dict) -> float:
+    exp = d.get("expires_at") or d.get("expiresAt") or 0
+    try:
+        exp = float(exp)
+    except (TypeError, ValueError):
+        return 0.0
+    return exp / 1000 if exp > 1e11 else exp  # tolerate milliseconds
+
+
+def _read_creds() -> tuple[Path, dict] | None:
+    """The credentials file with the latest expiry that holds an access token."""
     best = None
     for f in sorted((home() / "credentials").glob("*.json")):
         try:
             d = json.loads(f.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        tok = d.get("accessToken") or d.get("access_token")
-        if not isinstance(tok, str) or not tok:
+        if not isinstance(d, dict) or not (d.get("access_token") or d.get("accessToken")):
             continue
-        exp = d.get("expiresAt") or d.get("expires_at") or 0
+        if best is None or _expiry(d) > _expiry(best[1]):
+            best = (f, d)
+    return best
+
+
+def _save_atomic(path: Path, data: dict) -> None:
+    """Same recipe as Kimi's FileTokenStorage: 0600 temp file, fsync, rename."""
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
         try:
-            exp = float(exp)
-        except (TypeError, ValueError):
-            exp = 0.0
-        if exp > 1e11:  # milliseconds
-            exp /= 1000
-        if best is None or exp > best[1]:
-            best = (tok, exp)
-    if best is None:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def refresh_token(path: Path, d: dict) -> tuple[dict | None, str]:
+    """Refresh an expired token and save it. Returns (new creds, problem).
+
+    The server rotates refresh tokens, so the new one MUST be saved or Kimi would be logged out.
+    If another process (a running kimi) refreshed meanwhile, its token wins and ours is dropped.
+    """
+    old_rt = d.get("refresh_token") or d.get("refreshToken")
+    if not isinstance(old_rt, str) or not old_rt:
+        return None, "no refresh token (run `kimi login`)"
+    body = urllib.parse.urlencode(
+        {"client_id": CLIENT_ID, "grant_type": "refresh_token", "refresh_token": old_rt}
+    ).encode()
+    headers = {**UA, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    try:
+        with open(home() / "device_id") as fh:
+            headers["X-Msh-Device-Id"] = fh.read().strip()
+    except OSError:
+        pass
+    req = urllib.request.Request(oauth_host() + "/api/oauth/token", data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            resp = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403):
+            return None, "login expired (run `kimi login`)"
+        return None, f"token refresh failed: HTTP {e.code}"
+    except Exception as e:
+        return None, f"token refresh failed: {type(e).__name__}"
+    try:
+        access, new_rt, ttl = resp["access_token"], resp["refresh_token"], float(resp["expires_in"])
+        assert isinstance(access, str) and access and isinstance(new_rt, str) and new_rt and ttl > 0
+    except Exception:
+        return None, "token refresh failed: unexpected response"  # nothing saved, nothing lost
+    now_on_disk = _read_creds()
+    if now_on_disk and now_on_disk[0] == path:
+        cur = now_on_disk[1]
+        if (cur.get("refresh_token") or cur.get("refreshToken")) != old_rt:
+            return cur, ""  # someone else refreshed first; keep theirs
+    new = dict(d)
+    for k in ("accessToken", "refreshToken", "expiresAt"):  # drop camelCase twins, if any
+        new.pop(k, None)
+    new.update(
+        access_token=access,
+        refresh_token=new_rt,
+        expires_at=int(time.time() + ttl),
+        expires_in=int(ttl),
+    )
+    for k in ("scope", "token_type"):
+        if isinstance(resp.get(k), str):
+            new[k] = resp[k]
+    _save_atomic(path, new)
+    return new, ""
+
+
+def load_token(allow_refresh: bool = True) -> tuple[str | None, str]:
+    """Return (access_token, problem). Refreshes an expired token unless allow_refresh is false."""
+    found = _read_creds()
+    if found is None:
         return None, "no Kimi login found (run `kimi login`)"
-    if best[1] and best[1] < time.time():
-        return None, "access token expired (any `kimi` run refreshes it)"
-    return best[0], ""
+    path, d = found
+    if _expiry(d) and _expiry(d) < time.time() + 30:
+        if not allow_refresh:
+            return None, "access token expired"
+        d, problem = refresh_token(path, d)
+        if d is None:
+            return None, problem
+    return d.get("access_token") or d.get("accessToken"), ""
 
 
 def _ratio(v):
@@ -144,7 +255,7 @@ def fetch(token: str, url: str) -> dict:
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
             # urllib's default "Python-urllib" agent gets HTTP 403 from Kimi's edge.
-            "User-Agent": "kimi-subagent-quota/1.0",
+            **UA,
         },
     )
     try:
@@ -162,7 +273,7 @@ def cache_path() -> Path:
     return Path(base) / "kimi-subagent" / "kimi-quota.json"
 
 
-def get_quota(refresh: bool = False) -> dict:
+def get_quota(refresh: bool = False, allow_token_refresh: bool = True) -> dict:
     cp = cache_path()
     if not refresh:
         try:
@@ -171,7 +282,7 @@ def get_quota(refresh: bool = False) -> dict:
                 return c["result"]
         except Exception:
             pass
-    token, problem = load_token()
+    token, problem = load_token(allow_token_refresh)
     if token is None:
         return {"status": "unknown", "reason": problem}
     result = fetch(token, base_url() + "/usages")
@@ -189,8 +300,10 @@ def main() -> int:
     ap.add_argument("--max-5h", type=float, help="exit 3 if the 5-hour window is at least this %% used")
     ap.add_argument("--max-7d", type=float, help="exit 3 if the weekly window is at least this %% used")
     ap.add_argument("--refresh", action="store_true", help="ignore the cache")
+    ap.add_argument("--no-token-refresh", action="store_true",
+                    help="don't renew an expired login token (also KIMI_QUOTA_NO_TOKEN_REFRESH=1)")
     a = ap.parse_args()
-    res = get_quota(a.refresh)
+    res = get_quota(a.refresh, not (a.no_token_refresh or os.environ.get("KIMI_QUOTA_NO_TOKEN_REFRESH")))
     blocked = []
     for name, limit in (("five_hour", a.max_5h), ("weekly", a.max_7d)):
         w = res.get(name)

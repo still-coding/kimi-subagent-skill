@@ -54,7 +54,7 @@ Don't offer for questions, small fixes (under ~50 lines, one or two files), work
 Kimi's plan has its own 5-hour, weekly and monthly limits, and a task that hits one fails partway. Before a **large** delegation (a feature, refactor, broad review), run `python3 scripts/kimi_quota.py --max-5h 90 --max-7d 95` (cached for 60 s; skip it for small tasks).
 - Exit 0 with `status: ok`: go ahead.
 - Exit 3: a limit is nearly used. Tell the user which one and when it resets (`resets_in`), then do the work yourself or wait, as they prefer. Don't delegate anyway.
-- `status: unknown` (no login, expired token, endpoint unavailable): the check is experimental, so say nothing and delegate. Don't retry it.
+- `status: unknown` (no login, a rejected refresh, endpoint unavailable; an expired token is renewed automatically): the check is experimental, so say nothing and delegate. Don't retry it.
 
 If `kimi_run.py` returns `status: quota_exhausted`, the limit was hit mid-run. Don't retry. Run `kimi_quota.py --refresh` for the reset time, then offer to continue yourself or resume with `--session <id>` after the reset. Any partial work is in the worktree.
 
