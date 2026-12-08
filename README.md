@@ -10,6 +10,8 @@ Typical uses:
 
 Just ask: *"have kimi fix the failing tests"*, *"get a second opinion from kimi on auth.py"*, *"let kimi write the migration while you do the API"*.
 
+You don't have to name Kimi. When a request is substantial, self-contained work, Claude offers to delegate it in one line, and it does so only if you agree. With the optional [usage hook](#usage-aware-delegation), it offers more readily once your Claude plan usage gets high.
+
 ## How it works
 
 | Piece | What it does |
@@ -17,6 +19,7 @@ Just ask: *"have kimi fix the failing tests"*, *"get a second opinion from kimi 
 | `kimi-subagent/SKILL.md` | Tells Claude when to delegate, how to write a brief, which model and effort to pick, the safety rules, and how to review and merge Kimi's work |
 | `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk, and removes the worktree (`--check`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
+| `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) |
 | `kimi-subagent/agents/readonly.md` | Kimi agent profile without Write, Edit or Bash, used for read-only reviews |
 | `kimi-subagent/references/workflow.md` | Merging a worktree, follow-ups, parallel runs, troubleshooting (read only when needed) |
 | `kimi-subagent/references/kimi-cli.md` | Condensed Kimi Code CLI reference: flags, stream-json format, config, sessions |
@@ -64,9 +67,31 @@ Other options:
 - `./install.sh --project /path/to/repo` installs into `/path/to/repo/.claude/skills/`, for that project only.
 - To install manually, copy or symlink the `kimi-subagent/` folder into `~/.claude/skills/`.
 
+- `./install.sh --usage-hook` also sets up [usage-aware delegation](#usage-aware-delegation).
+
 Restart Claude Code, or start a new session, and check that the skill shows up under `/skills`.
 
 To uninstall: `rm ~/.claude/skills/kimi-subagent`.
+
+## Usage-aware delegation
+
+Optional. With it, Claude suggests Kimi more readily as you get close to your Claude plan limits.
+
+```bash
+./install.sh --usage-hook          # add it (backs up ~/.claude/settings.json first)
+./install.sh --remove-usage-hook   # remove it
+```
+
+Claude Code gives plan usage (5-hour and 7-day `used_percentage`) only to the status line command, not to hooks. So this installs two pieces:
+- **A status line** (`usage_statusline.py`) that shows `5h 42% · 7d 18%`, adds `→kimi` when a threshold is crossed, and saves the numbers to `~/.cache/kimi-subagent/usage.json`. If you already have a status line, it is kept, runs with the same input, and is shown first.
+- **A `UserPromptSubmit` hook** (`usage_hook.py`) that reads that file. Below the thresholds it prints nothing and costs no tokens. Above them it adds one sentence to your prompt: usage is high, so offer Kimi for substantial work. Claude still asks before delegating.
+
+Settings (as environment variables, e.g. in the `env` block of `settings.json`):
+- `KIMI_USAGE_5H` sets the 5-hour threshold in percent (default 70).
+- `KIMI_USAGE_7D` sets the 7-day threshold (default 85).
+- `KIMI_USAGE_HOOK=off` turns the hook off.
+
+The numbers only exist for Claude.ai subscriptions (Pro, Max, Team, Enterprise), not API keys. They also update only while a session's status line runs, and data more than 6 hours old, or from a window that has already reset, is ignored.
 
 ## Using the wrapper directly
 

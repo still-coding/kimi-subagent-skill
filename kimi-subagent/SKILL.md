@@ -1,6 +1,6 @@
 ---
 name: kimi-subagent
-description: Delegate tasks to Kimi Code CLI (the local `kimi` executable, Moonshot AI's coding agent) and run it headless as a subagent, for coding, bug fixes, refactors, tests, code review, codebase exploration and research. Use this whenever the user mentions kimi, Kimi Code, K3 or Moonshot, or says "ask kimi", "have kimi do it", "delegate to kimi", "let kimi handle", or "get a second opinion from kimi". Also use it when the user wants a second model's independent review, wants work offloaded or done in parallel by another agent, or wants to save Claude tokens on bulk work, even if they don't name kimi.
+description: Delegate tasks to Kimi Code CLI (the local `kimi` executable, Moonshot AI's coding agent) and run it headless as a subagent, for coding, bug fixes, refactors, tests, code review, codebase exploration and research. Use this whenever the user mentions kimi, Kimi Code, K3 or Moonshot, or says "ask kimi", "have kimi do it", "delegate to kimi", "let kimi handle", or "get a second opinion from kimi". Also use it when the user wants a second model's independent review, wants work offloaded or done in parallel by another agent, or wants to save Claude tokens on bulk work, even if they don't name kimi. Also consult it, and offer delegation in one line, when a request is substantial self-contained work (a multi-file feature, a test suite, a refactor, a bulk edit, a broad codebase review) or when a hook reports that Claude plan usage is high.
 ---
 
 # Kimi as a subagent
@@ -37,7 +37,17 @@ Write for a capable contractor who can't ask you anything:
 
 Save the brief at a unique path, e.g. `B=$(mktemp --suffix=.md)`, and never at a shared name like `/tmp/brief.md`, because parallel sessions overwrite each other's briefs.
 
-Delegate when the work is big enough to be worth a brief: features, refactors, test suites, bulk edits, reviews and second opinions, or very large inputs. Do tiny or conversational tasks yourself.
+## When to offer Kimi unprompted
+
+If the user didn't mention Kimi, **offer first; don't delegate on your own.** One line is enough, e.g. *"This is a self-contained feature, so Kimi could build it in a worktree while I review. Delegate it?"* Delegate only if they agree, then follow this file.
+
+Offer when the work is big enough to be worth a brief and can be checked by tests or a diff:
+- multi-file features, refactors, migrations, new test suites, bulk or mechanical edits;
+- broad exploration or review of a large codebase, a second opinion, or inputs too large for your context.
+
+Don't offer for questions, small fixes (under ~50 lines, one or two files), work that needs back-and-forth with the user, or when the user has said they want you to do it. Offer at most once per task; if they decline, don't ask again for that task.
+
+**Claude usage is high** when a hook adds a note like *"Claude plan usage is high (5-hour limit 81% used…)"*, which comes from the optional usage hook (`install.sh --usage-hook`). Then offer more readily, for medium-sized work as well, and say why: *"Your 5-hour Claude limit is at 81%. Kimi could do this so you don't run out. Delegate?"* Still wait for a yes.
 
 ## Model and effort
 
