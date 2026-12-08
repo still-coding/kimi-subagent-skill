@@ -49,6 +49,15 @@ Don't offer for questions, small fixes (under ~50 lines, one or two files), work
 
 **Claude usage is high** when a hook adds a note like *"Claude plan usage is high (5-hour limit 81% used…)"*, which comes from the optional usage hook (`install.sh --usage-hook`). Then offer more readily, for medium-sized work as well, and say why: *"Your 5-hour Claude limit is at 81%. Kimi could do this so you don't run out. Delegate?"* Still wait for a yes.
 
+## Check Kimi's limits first
+
+Kimi's plan has its own 5-hour, weekly and monthly limits, and a task that hits one fails partway. Before a **large** delegation (a feature, refactor, broad review), run `python3 scripts/kimi_quota.py --max-5h 90 --max-7d 95` (cached for 60 s; skip it for small tasks).
+- Exit 0 with `status: ok`: go ahead.
+- Exit 3: a limit is nearly used. Tell the user which one and when it resets (`resets_in`), then do the work yourself or wait, as they prefer. Don't delegate anyway.
+- `status: unknown` (no login, expired token, endpoint unavailable): the check is experimental, so say nothing and delegate. Don't retry it.
+
+If `kimi_run.py` returns `status: quota_exhausted`, the limit was hit mid-run. Don't retry. Run `kimi_quota.py --refresh` for the reset time, then offer to continue yourself or resume with `--session <id>` after the reset. Any partial work is in the worktree.
+
 ## Model and effort
 
 Pass `-m <alias>`, from `[models."kimi-code/…"]` in `~/.kimi-code/config.toml`, and `-e low|high|max`.
@@ -72,7 +81,7 @@ Access depends on the user's plan. The `*-highspeed` models are often refused (`
 
 ## After Kimi finishes
 
-1. Check `status` and `error`. Errors usually explain themselves: auth, quota, or a model the plan doesn't include.
+1. Check `status` and `error`. Errors usually explain themselves: auth, quota (`quota_exhausted`, see above), or a model the plan doesn't include.
 2. For writes, run the tests in the worktree, check `git diff --stat`, and read only the hunks that matter (see above).
 3. If something is wrong, resume with `--session <id>` and name the problem. That's cheaper than starting over.
 4. When the user wants the change applied, and only after any review they asked for, run `python3 scripts/kimi_land.py <worktree>`. It applies the change uncommitted, leaves out junk such as `__pycache__`, and removes the worktree. `--check` tests whether the patch applies cleanly, and `--discard` drops the worktree without applying it.

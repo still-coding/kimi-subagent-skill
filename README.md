@@ -19,6 +19,7 @@ You don't have to name Kimi. When a request is substantial, self-contained work,
 | `kimi-subagent/SKILL.md` | Tells Claude when to delegate, how to write a brief, which model and effort to pick, the safety rules, and how to review and merge Kimi's work |
 | `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk, and removes the worktree (`--check`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
+| `kimi-subagent/scripts/kimi_quota.py` | Checks Kimi's own 5-hour, weekly and monthly limits and their reset times (same endpoint as Kimi's `/usage`; experimental, so failures read as "unknown" and never block). Claude runs it before large delegations |
 | `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) |
 | `kimi-subagent/agents/readonly.md` | Kimi agent profile without Write, Edit or Bash, used for read-only reviews |
 | `kimi-subagent/references/workflow.md` | Merging a worktree, follow-ups, parallel runs, troubleshooting (read only when needed) |

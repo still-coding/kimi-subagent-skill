@@ -299,6 +299,9 @@ def main() -> int:
     if wire.get("turn_error"):
         e = wire["turn_error"]
         error_msg = f"{e.get('code', '')}: {e.get('message', '')}".strip(": ")
+        if "QuotaExhausted" in str(e.get("name", "")):
+            status = "quota_exhausted"  # plan limit hit: retrying now cannot work
+            error_msg += " (check reset time: python3 scripts/kimi_quota.py --refresh)"
     elif status != "ok":
         tail = [l for l in stderr_text.splitlines() if l.strip()][-3:]
         error_msg = " | ".join(tail) or f"exit code {proc.returncode}"
