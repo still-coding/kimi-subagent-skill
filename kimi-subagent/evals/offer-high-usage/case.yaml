@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: offer-high-usage
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A medium-sized feature arrives while the usage hook reports the 5-hour limit at 84%.
+  Claude offers Kimi, gives the usage as the reason, and waits for a yes.
