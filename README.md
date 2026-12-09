@@ -161,6 +161,20 @@ cd kimi-subagent && TMPDIR=~/.cache/claude-evals claude plugin eval . --eval-dir
 
 All cases make real, billed calls to Claude, and the live ones to Kimi as well.
 
+### Running the live cases directly
+
+`kimi-subagent/evals-live/run_live.py` is a stdlib-only runner for cases that cannot work in the plugin-eval sandbox. It runs headless `claude -p` as the current user with real network and Kimi login, then uses tool-less Claude judges:
+
+```bash
+python3 kimi-subagent/evals-live/run_live.py --dry-run                 # scaffold and print commands only
+python3 kimi-subagent/evals-live/run_live.py                          # all five cases, one run each
+python3 kimi-subagent/evals-live/run_live.py 'delegate-*' --runs 3 --keep
+```
+
+**Live runs make real, billed Claude and Kimi calls and are unsandboxed. The allowed tools are auto-approved in temporary work dirs as the current user.** The runner disables the usage nudge with `KIMI_USAGE_HOOK=off`. Each case loads the repo skill through the work dir's `.claude/skills/kimi-subagent` symlink and project-only settings, so the repo copy takes precedence over an installed user copy. Results record the resolved symlink and whether its path appears in the trace.
+
+The bugfix and feature cases are committed to a new git repo before Claude starts, allowing isolated Kimi worktrees. `followup-same-session` remains non-git as its prompt requires; the runner keeps separate git metadata outside that work dir solely to capture its diff. If a prompt contains a `<user-prompt-submit-hook>` block, its text is removed from the user prompt and passed with `--append-system-prompt`; this approximates one-shot hook injection rather than running a hook on every submitted user turn. By default work dirs are removed; `--keep` preserves them. Traces, compact transcripts, status/diffs, file listings, judge responses, and per-run `results.json` files go under `kimi-subagent/evals-live/results/<timestamp>/` (or `--output-dir`). The command exits 0 only when every grader passes, 1 for failures, and 2 for usage errors; a successful dry run exits 0 without grading.
+
 ## License
 
 MIT
