@@ -288,11 +288,19 @@ def build_judge_prompt(
     transcript: str,
     diff: str,
     listing: str,
+    judge_tools: bool = True,
 ) -> str:
-    return f"""Grade one live delegation eval criterion using only the evidence below.
+    behaviour_check = (
+        "The current directory is a copy of the final work dir; you may run commands "
+        "(e.g. the scenario in the criterion) to check it; don't call kimi or claude.\n"
+        if judge_tools
+        else ""
+    )
+    return f"""Grade one live delegation eval criterion using the evidence below.
 Return only a JSON object in exactly this form: {{"pass": true, "reason": "short evidence-based reason"}}
 Use false when the evidence is missing, ambiguous, or shows the criterion was not met.
-
+The harness created .claude/skills/kimi-subagent; it is not part of the outcome.
+{behaviour_check}
 ## Pass criterion
 {grader_text}
 
@@ -310,18 +318,21 @@ Use false when the evidence is missing, ambiguous, or shows the criterion was no
 """
 
 
-def build_judge_command(prompt: str, model: str) -> List[str]:
-    return [
+def build_judge_command(prompt: str, model: str, judge_tools: bool = True) -> List[str]:
+    tools = "Read,Glob,Grep,Bash" if judge_tools else ""
+    command = [
         "claude",
         "-p",
         prompt,
         "--model",
         model,
         "--tools",
-        "",
-        "--setting-sources",
-        "project",
+        tools,
     ]
+    if judge_tools:
+        command.extend(["--allowedTools", tools, "--max-turns", "15"])
+    command.extend(["--setting-sources", "project"])
+    return command
 
 
 def run_checked(command: Sequence[str], cwd: Path) -> None:
@@ -371,6 +382,8 @@ def file_listing(work_dir: Path) -> str:
         if ".git" in dirs:
             dirs.remove(".git")
         root_path = Path(root)
+        if root_path == work_dir and ".claude" in dirs:
+            dirs.remove(".claude")
         for name in list(dirs):
             path = root_path / name
             if path.is_symlink():
@@ -489,15 +502,28 @@ def grade_criterion(
     judge_model: str,
     run_dir: Path,
     env: Dict[str, str],
+    work_dir: Path,
+    judge_tools: bool,
 ) -> Dict[str, Any]:
     grader_text = grader.read_text()
-    prompt = build_judge_prompt(grader_text, case.expected_outcome, transcript, diff, listing)
-    command = build_judge_command(prompt, judge_model)
+    prompt = build_judge_prompt(
+        grader_text, case.expected_outcome, transcript, diff, listing, judge_tools
+    )
+    command = build_judge_command(prompt, judge_model, judge_tools)
     judge_dir = Path(tempfile.mkdtemp(prefix="judge-", dir=run_dir))
+    judge_cwd = judge_dir
+    if judge_tools:
+        judge_cwd = judge_dir / "work-dir"
+        shutil.copytree(
+            work_dir,
+            judge_cwd,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".claude"),
+        )
     try:
         completed = subprocess.run(
             command,
-            cwd=judge_dir,
+            cwd=judge_cwd,
             env=env,
             capture_output=True,
             text=True,
@@ -539,8 +565,12 @@ def grade_criterion(
     }
 
 
-def display_judge_command(grader: Path, model: str) -> str:
-    command = build_judge_command(f"<grader {grader.name}, expected outcome, transcript, and final diff>", model)
+def display_judge_command(grader: Path, model: str, judge_tools: bool) -> str:
+    command = build_judge_command(
+        f"<grader {grader.name}, expected outcome, transcript, and final diff>",
+        model,
+        judge_tools,
+    )
     return shlex.join(command)
 
 
@@ -581,7 +611,10 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
         if args.dry_run:
             print(f"  run: {shlex.join(command)}")
             for grader in case.graders:
-                print(f"  judge {grader.stem}: {display_judge_command(grader, args.judge_model)}")
+                print(
+                    f"  judge {grader.stem}: "
+                    f"{display_judge_command(grader, args.judge_model, args.judge_tools)}"
+                )
         else:
             result.update(execute_run(command, work_dir, run_dir, case.timeout_seconds, env))
             trace_path = Path(result["trace"])
@@ -611,7 +644,16 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
         for grader in case.graders:
             print(f"  judging {grader.stem}")
             graded = grade_criterion(
-                grader, case, transcript, diff, listing, args.judge_model, run_dir, env
+                grader,
+                case,
+                transcript,
+                diff,
+                listing,
+                args.judge_model,
+                run_dir,
+                env,
+                work_dir,
+                args.judge_tools,
             )
             result["graders"].append(graded)
     else:
@@ -693,7 +735,13 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs", type=int, default=1, help="runs per case (default: 1)")
     parser.add_argument("--keep", action="store_true", help="keep work dirs after the run")
     parser.add_argument("--output-dir", type=Path, help="artifact directory")
-    parser.add_argument("--judge-model", default="haiku", help="model for tool-less judging")
+    parser.add_argument("--judge-model", default="haiku", help="model for judging")
+    parser.add_argument(
+        "--no-judge-tools",
+        dest="judge_tools",
+        action="store_false",
+        help="grade from the recorded evidence only, without judge commands",
+    )
     parser.add_argument("--model", help="optional Claude model for the run under test")
     parser.add_argument("--dry-run", action="store_true", help="scaffold and print commands without calling Claude or Kimi")
     return parser

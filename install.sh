@@ -5,12 +5,18 @@
 #   ./install.sh --project <repo>    install into <repo>/.claude/skills
 #   ./install.sh --usage-hook        also add the usage status line + prompt hook to ~/.claude/settings.json
 #   ./install.sh --remove-usage-hook remove them again (and nothing else)
+#   ./install.sh --auto-update [URL] clone a self-updating install and register its SessionStart hook
+#   ./install.sh --remove-auto-update remove only the auto-update SessionStart hook
+#   ./install.sh --force             replace an existing skill installation
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)/kimi-subagent"
 DEST_ROOT="$HOME/.claude/skills"
 MODE=link
 USAGE=
+UPDATE=
+UPDATE_URL=
+FORCE=
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -18,17 +24,63 @@ while [ $# -gt 0 ]; do
     --project) shift; DEST_ROOT="$(cd "${1:?--project needs a path}" && pwd)/.claude/skills" ;;
     --usage-hook) USAGE=install ;;
     --remove-usage-hook) USAGE=uninstall ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    --auto-update)
+      UPDATE=install
+      if [ $# -gt 1 ] && [[ "$2" != --* ]]; then
+        shift
+        UPDATE_URL="$1"
+      fi
+      ;;
+    --remove-auto-update) UPDATE=uninstall ;;
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
 done
+
+if [ "$UPDATE" = uninstall ]; then
+  python3 "$SRC/scripts/setup_usage_hook.py" uninstall-update
+  exit 0
+fi
 
 DEST="$DEST_ROOT/kimi-subagent"
 mkdir -p "$DEST_ROOT"
 
 if [ "$USAGE" = uninstall ]; then
   python3 "$SRC/scripts/setup_usage_hook.py" uninstall; exit 0
+fi
+
+if [ "$UPDATE" = install ]; then
+  REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+  CLONE="${XDG_DATA_HOME:-$HOME/.local/share}/kimi-subagent-skill"
+  if [ -z "$UPDATE_URL" ]; then
+    UPDATE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
+  fi
+  if [ -z "$UPDATE_URL" ]; then
+    UPDATE_URL="https://github.com/still-coding/kimi-subagent-skill.git"
+  fi
+  if [ -e "$CLONE" ]; then
+    if [ ! -f "$CLONE/.kimi-skill-auto-update" ] || ! git -C "$CLONE" rev-parse --git-dir >/dev/null 2>&1; then
+      echo "error: $CLONE already exists and is not an auto-update install" >&2
+      exit 1
+    fi
+    echo "auto-update clone already exists: $CLONE"
+  else
+    mkdir -p "$(dirname "$CLONE")"
+    git clone "$UPDATE_URL" "$CLONE"
+  fi
+  touch "$CLONE/.kimi-skill-auto-update"
+  EXCLUDE="$CLONE/.git/info/exclude"
+  mkdir -p "$(dirname "$EXCLUDE")"
+  grep -qxF '.kimi-skill-auto-update' "$EXCLUDE" 2>/dev/null || \
+    printf '\n.kimi-skill-auto-update\n' >> "$EXCLUDE"
+  SRC="$CLONE/kimi-subagent"
+  if [ ! -d "$SRC" ]; then
+    echo "error: $UPDATE_URL does not contain kimi-subagent/" >&2
+    exit 1
+  fi
+  MODE=link
 fi
 
 usage_hook() {
@@ -38,14 +90,30 @@ usage_hook() {
   fi
 }
 
+update_hook() {
+  if [ "$UPDATE" = install ]; then
+    echo
+    python3 "$SRC/scripts/setup_usage_hook.py" install-update --scripts "$DEST/scripts"
+  fi
+}
+
+hooks() {
+  usage_hook
+  update_hook
+}
+
 if [ -e "$DEST" ] || [ -L "$DEST" ]; then
   if [ -L "$DEST" ] && [ "$(readlink -f "$DEST")" = "$SRC" ]; then
-    echo "already installed: $DEST -> $SRC"; usage_hook; exit 0
+    echo "already installed: $DEST -> $SRC"; hooks; exit 0
   fi
-  if [ "$USAGE" = install ] && [ -f "$DEST/scripts/usage_hook.py" ]; then
-    echo "skill already at $DEST"; usage_hook; exit 0
+  if [ "$USAGE" = install ] && [ "$UPDATE" != install ] && [ -f "$DEST/scripts/usage_hook.py" ]; then
+    echo "skill already at $DEST"; hooks; exit 0
   fi
-  echo "error: $DEST already exists; remove it first" >&2; exit 1
+  if [ "$FORCE" = 1 ]; then
+    rm -rf "$DEST"
+  else
+    echo "error: $DEST already exists; remove it first or use --force" >&2; exit 1
+  fi
 fi
 
 if [ "$MODE" = link ]; then
@@ -66,5 +134,5 @@ elif ! kimi --version 2>/dev/null | grep -qE '^([2-9]|[1-9][0-9])\.'; then
   echo
   echo "warning: kimi $(kimi --version 2>/dev/null) found; this skill needs Kimi Code CLI 2.9+ (not the legacy Python kimi-cli)."
 fi
-usage_hook
+hooks
 echo "Restart Claude Code (or start a new session) to pick up the skill."

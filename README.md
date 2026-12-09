@@ -20,7 +20,8 @@ You don't have to name Kimi, but for unprompted offers you need the optional [us
 | `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk and dependency links, and removes the worktree (`--check`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
 | `kimi-subagent/scripts/kimi_quota.py` | Checks Kimi's own 5-hour, weekly and monthly limits and their reset times (same endpoint as Kimi's `/usage`; experimental, so failures read as "unknown" and never block). Claude runs it before large delegations |
-| `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) |
+| `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) and hook registration |
+| `kimi-subagent/scripts/self_update.py` | Throttled, non-blocking fast-forward updates for auto-update installs |
 | `kimi-subagent/agents/readonly.md` | Kimi agent profile without Write, Edit or Bash, used for read-only reviews |
 | `kimi-subagent/references/workflow.md` | Merging a worktree, follow-ups, parallel runs, troubleshooting (read only when needed) |
 | `kimi-subagent/references/kimi-cli.md` | Condensed Kimi Code CLI reference: flags, stream-json format, config, sessions |
@@ -73,6 +74,20 @@ Other options:
 Restart Claude Code, or start a new session, and check that the skill shows up under `/skills`.
 
 To uninstall: `rm ~/.claude/skills/kimi-subagent`.
+
+## Auto-update
+
+```bash
+./install.sh --auto-update                 # use this checkout's origin, or the GitHub URL
+./install.sh --auto-update <URL>            # use a specific Git remote
+./install.sh --remove-auto-update          # remove only the SessionStart hook
+```
+
+Auto-update clones into `${XDG_DATA_HOME:-~/.local/share}/kimi-subagent-skill`, links the skill there, and registers a `SessionStart` hook. If a different skill is already installed, the installer refuses unless you pass `--force`. Removing the hook leaves the clone and skill link in place.
+
+At session start, the hook exits immediately when disabled, when no auto-update marker is present, or when the last check was under **6 hours** ago. Otherwise it starts a detached update: only a clean clone on a branch with an upstream is fetched and fast-forwarded. Dirty or diverged checkouts are left alone, and updates take effect at the next session start. Development checkouts have no marker and are never pulled.
+
+Each update attempt logs one line to `~/.cache/kimi-subagent/update.log`. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out.
 
 ## Usage-aware delegation
 
@@ -163,15 +178,16 @@ All cases make real, billed calls to Claude, and the live ones to Kimi as well.
 
 ### Running the live cases directly
 
-`kimi-subagent/evals-live/run_live.py` is a stdlib-only runner for cases that cannot work in the plugin-eval sandbox. It runs headless `claude -p` as the current user with real network and Kimi login, then uses tool-less Claude judges:
+`kimi-subagent/evals-live/run_live.py` is a stdlib-only runner for cases that cannot work in the plugin-eval sandbox. It runs headless `claude -p` as the current user with real network and Kimi login, then uses Claude judges that can inspect and run the final work dir:
 
 ```bash
 python3 kimi-subagent/evals-live/run_live.py --dry-run                 # scaffold and print commands only
 python3 kimi-subagent/evals-live/run_live.py                          # all five cases, one run each
 python3 kimi-subagent/evals-live/run_live.py 'delegate-*' --runs 3 --keep
+python3 kimi-subagent/evals-live/run_live.py --no-judge-tools  # evidence-only judging
 ```
 
-**Live runs make real, billed Claude and Kimi calls and are unsandboxed. The allowed tools are auto-approved in temporary work dirs as the current user.** The runner disables the usage nudge with `KIMI_USAGE_HOOK=off`. Each case loads the repo skill through the work dir's `.claude/skills/kimi-subagent` symlink and project-only settings, so the repo copy takes precedence over an installed user copy. Results record the resolved symlink and whether its path appears in the trace.
+**Live runs make real, billed Claude and Kimi calls and are unsandboxed. The allowed tools are auto-approved in temporary work dirs as the current user.** Judges can use `Read`, `Glob`, `Grep`, and `Bash` unsandboxed, but only in a throwaway copy of the final work dir, with the harness's `.claude` link excluded. `--no-judge-tools` restores evidence-only judging. The runner disables the usage nudge with `KIMI_USAGE_HOOK=off`. Each case loads the repo skill through the work dir's `.claude/skills/kimi-subagent` symlink and project-only settings, so the repo copy takes precedence over an installed user copy. Results record the resolved symlink and whether its path appears in the trace.
 
 The bugfix and feature cases are committed to a new git repo before Claude starts, allowing isolated Kimi worktrees. `followup-same-session` remains non-git as its prompt requires; the runner keeps separate git metadata outside that work dir solely to capture its diff. If a prompt contains a `<user-prompt-submit-hook>` block, its text is removed from the user prompt and passed with `--append-system-prompt`; this approximates one-shot hook injection rather than running a hook on every submitted user turn. By default work dirs are removed; `--keep` preserves them. Traces, compact transcripts, status/diffs, file listings, judge responses, and per-run `results.json` files go under `kimi-subagent/evals-live/results/<timestamp>/` (or `--output-dir`). The command exits 0 only when every grader passes, 1 for failures, and 2 for usage errors; a successful dry run exits 0 without grading.
 

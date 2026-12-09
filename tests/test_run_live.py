@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -95,6 +96,42 @@ class JudgeAnswerTests(unittest.TestCase):
         answer = run_live.parse_judge_answer("This is not JSON.")
         self.assertFalse(answer["pass"])
         self.assertIn("Unparseable judge answer", answer["reason"])
+
+
+class JudgeExecutionTests(unittest.TestCase):
+    def test_file_listing_excludes_claude_directory(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            work_dir = Path(tempdir)
+            (work_dir / "app.py").write_text("print('ok')\n")
+            (work_dir / ".claude" / "skills").mkdir(parents=True)
+            (work_dir / ".claude" / "skills" / "kimi-subagent").symlink_to(
+                work_dir, target_is_directory=True
+            )
+            listing = run_live.file_listing(work_dir)
+        self.assertIn("app.py", listing)
+        self.assertNotIn(".claude", listing)
+        self.assertNotIn("kimi-subagent", listing)
+
+    def test_judge_command_has_tools_by_default_and_none_when_disabled(self):
+        enabled = run_live.build_judge_command("grade", "haiku")
+        self.assertEqual(enabled[enabled.index("--tools") + 1], "Read,Glob,Grep,Bash")
+        self.assertEqual(
+            enabled[enabled.index("--allowedTools") + 1], "Read,Glob,Grep,Bash"
+        )
+        self.assertEqual(enabled[enabled.index("--max-turns") + 1], "15")
+        self.assertEqual(enabled[enabled.index("--setting-sources") + 1], "project")
+
+        args = run_live.make_parser().parse_args(["--no-judge-tools"])
+        disabled = run_live.build_judge_command("grade", "haiku", args.judge_tools)
+        self.assertEqual(disabled[disabled.index("--tools") + 1], "")
+        self.assertNotIn("--allowedTools", disabled)
+        self.assertNotIn("--max-turns", disabled)
+
+    def test_judge_prompt_mentions_harness_link_and_behaviour_checks(self):
+        prompt = run_live.build_judge_prompt("criterion", "outcome", "trace", "diff", "files")
+        self.assertIn("harness created .claude/skills/kimi-subagent", prompt)
+        self.assertIn("current directory is a copy of the final work dir", prompt)
+        self.assertIn("don't call kimi or claude", prompt)
 
 
 if __name__ == "__main__":

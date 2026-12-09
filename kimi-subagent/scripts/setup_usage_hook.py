@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Add (or remove) the kimi-subagent usage status line and prompt hook in a Claude Code settings.json.
+"""Add or remove kimi-subagent hooks in a Claude Code settings.json.
 
-  setup_usage_hook.py install   [--settings PATH] [--scripts DIR]
-  setup_usage_hook.py uninstall [--settings PATH]
+  setup_usage_hook.py install          [--settings PATH] [--scripts DIR]
+  setup_usage_hook.py uninstall        [--settings PATH]
+  setup_usage_hook.py install-update   [--settings PATH] [--scripts DIR]
+  setup_usage_hook.py uninstall-update [--settings PATH]
 
 install: backs up settings.json to settings.json.bak-<timestamp>, sets statusLine to
 usage_statusline.py (keeping an existing status line command through --chain), and adds
 usage_hook.py under hooks.UserPromptSubmit. Running it twice changes nothing.
 uninstall: removes both and restores the chained status line command, if any.
+install-update and uninstall-update manage self_update.py under hooks.SessionStart.
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from pathlib import Path
 
 MARK_STATUS = "usage_statusline.py"
 MARK_HOOK = "usage_hook.py"
+MARK_UPDATE = "self_update.py"
 
 
 def load(p: Path) -> dict:
@@ -120,19 +124,65 @@ def uninstall(settings: Path) -> None:
         print("nothing to remove")
 
 
+def install_update(settings: Path, scripts: Path) -> None:
+    data = load(settings)
+    hook_cmd = f"python3 {shlex.quote(str(scripts / MARK_UPDATE))}"
+    groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+    present = any(
+        MARK_UPDATE in hook.get("command", "")
+        for group in groups
+        for hook in group.get("hooks", [])
+    )
+    if not present:
+        groups.append({"hooks": [{"type": "command", "command": hook_cmd, "timeout": 5}]})
+    if not write(settings, data):
+        print("already set up; settings.json unchanged")
+    print(f"SessionStart hook: {hook_cmd}" + (" (already present)" if present else ""))
+
+
+def uninstall_update(settings: Path) -> None:
+    data = load(settings)
+    hooks = data.get("hooks", {})
+    groups = hooks.get("SessionStart", [])
+    kept = []
+    for group in groups:
+        commands = [
+            hook
+            for hook in group.get("hooks", [])
+            if MARK_UPDATE not in hook.get("command", "")
+        ]
+        if commands:
+            kept.append({**group, "hooks": commands})
+    if kept == groups:
+        print("nothing to remove")
+        return
+    if kept:
+        hooks["SessionStart"] = kept
+    else:
+        hooks.pop("SessionStart", None)
+    if not hooks:
+        data.pop("hooks", None)
+    write(settings, data)
+    print("removed the kimi-subagent auto-update hook")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("action", choices=["install", "uninstall"])
+    ap.add_argument("action", choices=["install", "uninstall", "install-update", "uninstall-update"])
     ap.add_argument("--settings", default="~/.claude/settings.json")
     ap.add_argument("--scripts", default=str(Path(__file__).resolve().parent),
-                    help="directory holding usage_statusline.py and usage_hook.py")
+                    help="directory holding the hook scripts")
     a = ap.parse_args()
     settings = Path(a.settings).expanduser()
     try:
         if a.action == "install":
             install(settings, Path(a.scripts).expanduser())
-        else:
+        elif a.action == "uninstall":
             uninstall(settings)
+        elif a.action == "install-update":
+            install_update(settings, Path(a.scripts).expanduser())
+        else:
+            uninstall_update(settings)
     except json.JSONDecodeError as e:
         sys.exit(f"setup_usage_hook: {settings} is not valid JSON ({e}); fix it first")
     return 0
