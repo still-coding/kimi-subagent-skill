@@ -132,20 +132,28 @@ Pass `-m <alias>` (the `kimi-code/` prefix is optional) and `-e low|high|max`. E
 
 ## Evals
 
-`kimi-subagent/evals/` holds test cases in the `claude plugin eval` format, including:
-- `delegate-bugfix-worktree`: a bug fix in a worktree, with the diff shown before anything lands
-- `readonly-security-review`: a second-opinion review where Kimi is technically unable to write
-- `followup-same-session`: two turns in one Kimi session
-- `offer-*` and `no-offer-*`: whether Claude offers Kimi unprompted when it should, and stays quiet when it shouldn't; the `*-nudge` variants include the usage hook's low-usage nudge
-- `budgets-feature` and `csv-import`: multi-file features on a small app, used to compare Claude's token cost when delegating against doing the work itself
+Test cases in the `claude plugin eval` format live in two folders.
 
-To run them:
+`kimi-subagent/evals/` is the default suite. It checks when Claude offers Kimi, and it never runs Kimi:
+- `offer-*` and `no-offer-*`: whether Claude offers Kimi unprompted when it should, and stays quiet when it shouldn't. The `*-nudge` variants include the usage hook's low-usage nudge.
 
 ```bash
 cd kimi-subagent && claude plugin eval . --allow-tools Write,Edit,Bash --scaffold
 ```
 
-These cases make real, billed calls to both Claude and Kimi.
+`kimi-subagent/evals-live/` holds cases where Claude actually delegates to Kimi:
+- `delegate-bugfix-worktree`: a bug fix in a worktree, with the diff shown before anything lands
+- `readonly-security-review`: a second-opinion review where Kimi is technically unable to write
+- `followup-same-session`: two turns in one Kimi session
+- `budgets-feature` and `csv-import`: multi-file features on a small app, used to compare Claude's token cost when delegating against doing the work itself
+
+**They can't pass under `claude plugin eval` as of Claude Code 2.1.337.** Its sandbox blocks all network, including Kimi's API, and runs with a fresh home directory, so `kimi` has no login. On Linux, Bash in the sandbox also can't write anything unless `TMPDIR` points outside `/tmp`. They're kept for a harness that allows network access:
+
+```bash
+cd kimi-subagent && TMPDIR=~/.cache/claude-evals claude plugin eval . --eval-dir evals-live --allow-tools Write,Edit,Bash --scaffold
+```
+
+All cases make real, billed calls to Claude, and the live ones to Kimi as well.
 
 ## License
 
