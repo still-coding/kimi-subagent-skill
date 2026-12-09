@@ -17,7 +17,7 @@ You don't have to name Kimi, but for unprompted offers you need the optional [us
 | Piece | What it does |
 |---|---|
 | `kimi-subagent/SKILL.md` | Tells Claude when to delegate, how to write a brief, which model and effort to pick, the safety rules, and how to review and merge Kimi's work |
-| `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk, and removes the worktree (`--check`, `--discard`) |
+| `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk and dependency links, and removes the worktree (`--check`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
 | `kimi-subagent/scripts/kimi_quota.py` | Checks Kimi's own 5-hour, weekly and monthly limits and their reset times (same endpoint as Kimi's `/usage`; experimental, so failures read as "unknown" and never block). Claude runs it before large delegations |
 | `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) |
@@ -27,7 +27,7 @@ You don't have to name Kimi, but for unprompted offers you need the optional [us
 
 The wrapper runs in one of two modes:
 - **`--mode read`** (the default) runs Kimi in place with the read-only profile, so it can't modify anything.
-- **`--mode write`** runs Kimi in a fresh **git worktree** (`kimi -w`). Your checkout stays untouched until Claude, or you, review the diff and apply it. In a directory that isn't a git repo it refuses unless you pass `--in-place`.
+- **`--mode write`** creates a fresh detached **git worktree** under `~/.kimi-code/worktrees/` (or `$KIMI_CODE_HOME/worktrees/`). Your checkout stays untouched until Claude, or you, review the diff and apply it. In a directory that isn't a git repo it refuses unless you pass `--in-place`.
 
 Kimi's headless mode auto-approves every action, so write mode always isolates it unless you opt out. The wrapper also hides your Claude skills from Kimi by default (`--skills-dir` set to an empty folder). Otherwise Kimi would try to follow them, including this one.
 
@@ -129,6 +129,12 @@ Fixed add() …
 ### Models and effort
 
 Pass `-m <alias>` (the `kimi-code/` prefix is optional) and `-e low|high|max`. Effort is applied through `KIMI_MODEL_THINKING_EFFORT`. The defaults are `k3.1-pro` at `high`; override them with the `KIMI_RUN_MODEL` and `KIMI_RUN_EFFORT` environment variables. The available aliases depend on your Kimi plan; look under `[models.…]` in `~/.kimi-code/config.toml`. Some plans can't use the `*-highspeed` models, and the wrapper reports the provider's error when a model is refused.
+
+### Dependencies and parallel writes
+
+For a new write worktree, `--deps link` (the default) symlinks each existing, gitignored `node_modules`, `.venv` or `venv` found at `--cwd` or the repository root. They remain shared with the checkout, so Kimi is told not to install, update or delete their packages. `--deps none` disables linking. The result's `deps_linked` lists the linked relative paths.
+
+`KIMI_RUN_MAX_WRITES` limits concurrent writes across wrapper processes (default 2), including resumed write sessions. A process without a slot polls every 2 seconds and prints one waiting line; waiting counts against `--timeout`, and a wait timeout never starts Kimi. Read runs are not limited. Slots are `flock` files under the log root and release automatically when a process exits.
 
 ## Evals
 

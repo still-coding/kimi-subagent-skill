@@ -6,7 +6,8 @@
   kimi_land.py <worktree> --keep     apply but keep the worktree
   kimi_land.py <worktree> --discard  throw the worktree away without applying
 
-Junk (__pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache) is left out of the patch.
+Junk (__pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache) and dependency directories
+(node_modules, .venv, venv) are left out of the patch.
 Refuses to apply a run that did not finish cleanly (quota, error, timeout: its report may be missing and
 its changes unreviewed) unless you pass --force. Always lists packaging/config changes and new untracked
 folders first, since those are where unrequested workarounds hide (package.json, lockfiles, CI, vendor/).
@@ -21,7 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-JUNK = ["__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache", ".ruff_cache"]
+JUNK = ["__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        "node_modules", ".venv", "venv"]
 # Basenames and path patterns for packaging, dependency, build and CI configuration.
 PACKAGING = [
     "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", ".npmrc",

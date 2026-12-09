@@ -10,9 +10,10 @@ Stdlib only. Run `kimi_run.py --help` for options.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,7 @@ READONLY_AGENT = SKILL_DIR / "agents" / "readonly.md"
 MAX_INLINE_PROMPT = 100_000  # bytes; Linux caps a single argv string at 128 KiB
 DEFAULT_MODEL = "k3.1-pro"
 DEFAULT_EFFORT = "high"
+DEPENDENCY_DIRS = ("node_modules", ".venv", "venv")
 
 
 def kimi_home() -> Path:
@@ -46,6 +48,96 @@ def is_git_repo(path: Path) -> bool:
 def git(path: Path, *args: str) -> str:
     r = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
     return r.stdout.strip()
+
+
+def create_worktree(cwd: Path, name: str, base: str | None) -> tuple[Path, Path]:
+    repo_root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+    if Path(name).name != name or name in ("", ".", ".."):
+        sys.exit("kimi_run: --worktree must be a simple name, not a path")
+    digest = hashlib.sha256(str(repo_root).encode()).hexdigest()[:12]
+    worktree = kimi_home() / "worktrees" / f"wd_{repo_root.name}_{digest}" / name
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(worktree), base or "HEAD"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        sys.exit(f"kimi_run: git worktree add failed:\n{r.stderr.strip()}")
+    return worktree, worktree / cwd.relative_to(repo_root)
+
+
+def link_dependencies(cwd: Path, worktree: Path, deps: str) -> list[str]:
+    if deps == "none":
+        return []
+    repo_root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+    candidates = []
+    for directory in (cwd, repo_root):
+        for name in DEPENDENCY_DIRS:
+            source = directory / name
+            if source not in candidates:
+                candidates.append(source)
+    linked = []
+    for source in candidates:
+        if not source.is_dir():
+            continue
+        relative = source.relative_to(repo_root)
+        ignored = subprocess.run(
+            ["git", "-C", str(repo_root), "check-ignore", "-q", "--", relative.as_posix()],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if ignored.returncode != 0:
+            continue
+        target = worktree / relative
+        if target.exists() or target.is_symlink():
+            continue
+        target.symlink_to(source, target_is_directory=True)
+        linked.append(relative.as_posix())
+    return linked
+
+
+def dependency_note(linked: list[str]) -> str:
+    if not linked:
+        return "Dependencies are not installed in this worktree."
+    paths = ", ".join(linked)
+    if len(linked) == 1:
+        return (f"Dependencies: {paths} is symlinked from the main checkout and shared with it. "
+                "Use it, but do not install, update or delete packages in it.")
+    return (f"Dependencies: {paths} are symlinked from the main checkout and shared with it. "
+            "Use them, but do not install, update or delete packages in them.")
+
+
+def write_limit() -> int:
+    raw = os.environ.get("KIMI_RUN_MAX_WRITES", "2")
+    try:
+        limit = int(raw)
+    except ValueError:
+        sys.exit(f"kimi_run: KIMI_RUN_MAX_WRITES must be a positive integer, not {raw!r}")
+    if limit < 1:
+        sys.exit(f"kimi_run: KIMI_RUN_MAX_WRITES must be a positive integer, not {raw!r}")
+    return limit
+
+
+def acquire_write_slot(limit: int, deadline: float):
+    lock_dir = default_log_root() / "write-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    announced = False
+    while True:
+        for index in range(limit):
+            slot = open(lock_dir / f"slot-{index}.lock", "a")
+            try:
+                fcntl.flock(slot.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                slot.close()
+            else:
+                return slot
+        if not announced:
+            print(f"kimi_run: all {limit} write slots are busy; waiting for one (timeout applies)",
+                  file=sys.stderr, flush=True)
+            announced = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(2.0, remaining))
 
 
 def find_session_dir(session_id: str) -> Path | None:
@@ -130,6 +222,8 @@ def main() -> int:
                     help="write mode without a worktree: edit the cwd directly (needs user consent)")
     ap.add_argument("--worktree", metavar="NAME", help="worktree name for write mode (default: auto)")
     ap.add_argument("--worktree-base", metavar="REF", help="git ref the worktree starts from (default: HEAD)")
+    ap.add_argument("--deps", choices=["link", "none"], default="link",
+                    help="link gitignored node_modules/.venv/venv directories into the worktree (default: link)")
     ap.add_argument("--model", "-m", default=os.environ.get("KIMI_RUN_MODEL", DEFAULT_MODEL),
                     help=f"model alias; bare names get 'kimi-code/' prefixed (default: {DEFAULT_MODEL})")
     ap.add_argument("--effort", "-e", choices=["low", "high", "max"],
@@ -141,7 +235,8 @@ def main() -> int:
     ap.add_argument("--agent-file", help="custom kimi agent profile (overrides the read-mode default)")
     ap.add_argument("--kimi-skills", action="store_true",
                     help="let kimi auto-load user/project skills (off by default: Claude's skills confuse it)")
-    ap.add_argument("--timeout", type=int, default=1800, help="seconds before kimi is killed (default 1800)")
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="seconds allowed for write-slot wait plus kimi execution (default 1800)")
     ap.add_argument("--log-dir", help="where to save transcript + result.json (default: $TMPDIR/kimi-runs/<ts>)")
     ap.add_argument("--max-answer-chars", type=int, default=6000,
                     help="truncate the printed final answer (full text is always saved)")
@@ -159,6 +254,8 @@ def main() -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_dir = Path(args.log_dir) if args.log_dir else default_log_root() / f"{stamp}-{os.getpid()}"
     log_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    deadline = t0 + args.timeout
 
     model = args.model if "/" in args.model else f"kimi-code/{args.model}"
     prompt, extra_dirs = build_prompt(args, log_dir)
@@ -172,6 +269,9 @@ def main() -> int:
         cmd += ["--skills-dir", str(empty)]
 
     use_worktree = False
+    worktree = None
+    worktree_name = None
+    deps_linked: list[str] = []
     if args.session:
         cmd += ["-S", args.session]  # resumed sessions keep their own cwd / worktree and agent
         # kimi refuses to resume from an unrelated directory, so run from the session's recorded cwd.
@@ -184,8 +284,8 @@ def main() -> int:
             scwd = None
         if scwd and Path(scwd).is_dir():
             cwd = Path(scwd).resolve()
-        if args.agent_file or args.worktree:
-            notes.append("--agent-file/--worktree ignored when resuming a session")
+        if args.agent_file or args.worktree or args.worktree_base:
+            notes.append("--agent-file/--worktree/--worktree-base ignored when resuming a session")
     else:
         agent_file = args.agent_file or (str(READONLY_AGENT) if args.mode == "read" else None)
         if agent_file:
@@ -195,10 +295,7 @@ def main() -> int:
                 sys.exit(f"kimi_run: {cwd} is not a git repo, so write mode cannot isolate kimi in a "
                          "worktree. Ask the user, then re-run with --in-place (or `git init` + commit first).")
             use_worktree = True
-            name = args.worktree or f"kimi-{stamp}"
-            cmd += ["-w", name]
-            if args.worktree_base:
-                cmd += ["--worktree-base", args.worktree_base]
+            worktree_name = args.worktree or f"kimi-{stamp}-{os.getpid()}"
             if git(cwd, "status", "--porcelain", "--untracked-files=no"):
                 notes.append("main checkout has uncommitted changes to tracked files; the worktree starts "
                              f"from {args.worktree_base or 'HEAD'} and does NOT include them")
@@ -207,28 +304,52 @@ def main() -> int:
         cmd += ["--add-dir", d]
 
     env = dict(os.environ, KIMI_MODEL_THINKING_EFFORT=args.effort)
-
     transcript = log_dir / "transcript.jsonl"
     stderr_path = log_dir / "stderr.txt"
-    (log_dir / "command.txt").write_text(" ".join(json.dumps(c) if " " in c else c for c in cmd) + "\n")
 
-    started_ms = int(time.time() * 1000)
-    t0 = time.time()
+    limited_write = args.mode == "write" or bool(args.session and "/worktrees/" in str(cwd))
+    slot = None
+    limit = None
+    waiting_timed_out = False
+    if limited_write:
+        limit = write_limit()
+        slot = acquire_write_slot(limit, deadline)
+        waiting_timed_out = slot is None
+
+    proc = None
     timed_out = False
-    with open(transcript, "w") as out, open(stderr_path, "w") as err:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=err,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
-        try:
-            proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-    duration = round(time.time() - t0, 1)
+    started_ms = int(time.time() * 1000)
+    run_cwd = cwd
+    try:
+        if not waiting_timed_out:
+            if use_worktree:
+                wt, run_cwd = create_worktree(cwd, worktree_name, args.worktree_base)
+                worktree = str(wt)
+                deps_linked = link_dependencies(cwd, wt, args.deps)
+                cmd[2] = dependency_note(deps_linked) + "\n" + prompt
+            (log_dir / "command.txt").write_text(
+                " ".join(json.dumps(c) if " " in c else c for c in cmd) + "\n")
+            started_ms = int(time.time() * 1000)
+            with open(transcript, "w") as out, open(stderr_path, "w") as err:
+                proc = subprocess.Popen(cmd, cwd=run_cwd, env=env, stdout=out, stderr=err,
+                                        stdin=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+        else:
+            transcript.touch()
+            stderr_path.touch()
+    finally:
+        if slot is not None:
+            slot.close()
+    duration = round(time.monotonic() - t0, 1)
 
     # ---- parse stream-json transcript
     final_answer = None
@@ -259,16 +380,12 @@ def main() -> int:
             retries.append({k: ev.get(k) for k in ("error_name", "error_message", "status_code")})
 
     stderr_text = stderr_path.read_text(errors="replace")
-    worktree = None
-    m = re.search(r"^Worktree:\s+(\S+)", stderr_text, re.M)
-    if m:
-        worktree = m.group(1)
 
     wire = {}
     sdir = find_session_dir(session_id) if session_id else None
     if sdir is None:
         # Failed runs print no resume hint; find the session this run created by cwd + time.
-        sdir = guess_session_dir(str(Path(worktree) if worktree else cwd), started_ms - 2000)
+        sdir = guess_session_dir(str(run_cwd), started_ms - 2000)
         if sdir is not None:
             session_id = session_id or sdir.name
     if sdir:
@@ -286,17 +403,21 @@ def main() -> int:
             "diffstat": git(target, "diff", "--stat", "HEAD", "--", "."),
         }
 
-    if timed_out:
+    exit_code = proc.returncode if proc is not None else None
+    if timed_out or waiting_timed_out:
         status = "timeout"
-    elif proc.returncode == 0:
+    elif exit_code == 0:
         status = "ok"
-    elif proc.returncode == 4:
+    elif exit_code == 4:
         status = "session_locked"
     else:
         status = "error"
 
     error_msg = None
-    if wire.get("turn_error"):
+    if waiting_timed_out:
+        error_msg = (f"timed out after {args.timeout}s waiting for one of {limit} write slots "
+                     "(KIMI_RUN_MAX_WRITES); kimi was not started")
+    elif wire.get("turn_error"):
         e = wire["turn_error"]
         error_msg = f"{e.get('code', '')}: {e.get('message', '')}".strip(": ")
         if "QuotaExhausted" in str(e.get("name", "")):
@@ -304,14 +425,14 @@ def main() -> int:
             error_msg += " (check reset time: python3 scripts/kimi_quota.py --refresh)"
     elif status != "ok":
         tail = [l for l in stderr_text.splitlines() if l.strip()][-3:]
-        error_msg = " | ".join(tail) or f"exit code {proc.returncode}"
+        error_msg = " | ".join(tail) or f"exit code {exit_code}"
 
     if final_answer is not None:
         (log_dir / "final.md").write_text(final_answer)
 
     result = {
         "status": status,
-        "exit_code": proc.returncode,
+        "exit_code": exit_code,
         "error": error_msg,
         "session_id": session_id,
         "model": model,
@@ -319,6 +440,7 @@ def main() -> int:
         "mode": "resume" if args.session else ("write-in-place" if args.in_place and args.mode == "write" else args.mode),
         "cwd": str(cwd),
         "worktree": worktree,
+        "deps_linked": deps_linked,
         "duration_s": duration,
         "usage": wire.get("usage"),
         "tool_calls": dict(tools),
@@ -345,7 +467,7 @@ def main() -> int:
         return 0 if status == "ok" else 1
 
     p = print
-    p(f"status: {status} (exit {proc.returncode}) in {duration}s")
+    p(f"status: {status} (exit {exit_code if exit_code is not None else 'not started'}) in {duration}s")
     if error_msg:
         p(f"error: {error_msg}")
     p(f"session: {session_id}  model: {model}  effort: {args.effort}  mode: {result['mode']}")

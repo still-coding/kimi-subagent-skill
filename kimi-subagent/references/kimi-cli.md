@@ -50,6 +50,7 @@ Sources: https://moonshotai.github.io/kimi-code/ (docs; `llms-full.txt` has ever
 
 ## 5. Worktrees and directories
 - `kimi -w [name]` creates `~/.kimi-code/worktrees/wd_<repo>_<hash>/<name>` in detached HEAD from HEAD (or `--worktree-base`), then runs there. It prints `Worktree: <path>` to stderr. Uncommitted changes in the main checkout stay behind. Git repos only.
+- `kimi_run.py --mode write` instead runs `git worktree add --detach` itself, then starts `kimi` from that directory without `-w`. This lets it link already-installed, gitignored dependency directories before the run; the reported path and cleanup stay the same.
 - To clean up: `git -C <repo> worktree remove --force <path>`.
 - `--add-dir` widens the workspace scope. `.kimi-code/local.toml` takes `[workspace] additional_dir`.
 

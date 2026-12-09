@@ -2,7 +2,7 @@
 
 ## Bringing in a worktree's changes
 A Kimi worktree lives at `~/.kimi-code/worktrees/wd_<repo>_<hash>/<name>`, as a detached HEAD in the same repository.
-- Use `scripts/kimi_land.py <worktree>` for the normal case. It applies the change uncommitted to the main checkout, leaves out caches, removes the worktree, and prints the status and diff stat. It also takes `--check`, `--keep` and `--discard`.
+- Use `scripts/kimi_land.py <worktree>` for the normal case. It applies the change uncommitted to the main checkout, leaves out caches and `node_modules`/`.venv`/`venv` dependency links, removes the worktree, and prints the status and diff stat. It also takes `--check`, `--keep` and `--discard`.
 - If the patch no longer applies, the main checkout changed after the worktree was created. Resume the Kimi session and ask it to rebase onto the current state of the repo, or resolve the conflict yourself.
 - To land it as a commit instead, ask Kimi to commit in the worktree (with `--session`), then run `git -C <repo> cherry-pick <sha>` followed by `kimi_land.py <worktree> --discard`.
 - If the user asked to review first, wait for their go-ahead before landing anything.
@@ -14,7 +14,8 @@ A Kimi worktree lives at `~/.kimi-code/worktrees/wd_<repo>_<hash>/<name>`, as a 
 
 ## Parallel runs
 - Launch several runs as separate background Bash calls.
-- Give each run its own `--worktree NAME`; the default name is a timestamp, so two runs started in the same second would collide.
+- Give each run its own `--worktree NAME` when you want predictable paths; automatic names include the process id and do not collide.
+- At most `KIMI_RUN_MAX_WRITES` writes run at once (default 2), across processes. Others wait, with the wait counted against `--timeout`; read runs are unlimited. Resumed worktree sessions count too; pass `--mode write` when resuming an in-place write.
 - Keep their scopes from overlapping, then merge them one at a time.
 - Each run uses the user's Kimi quota, so don't start more runs than the task needs.
 
