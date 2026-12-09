@@ -399,7 +399,9 @@ def main() -> int:
     if target and target.is_dir() and is_git_repo(target):
         changes = {
             # limit to the directory kimi worked in (it may be a subfolder of a bigger repo)
-            "status": git(target, "status", "--short", "--untracked-files=all", "--", "."),
+            # Linked dependency dirs show up as untracked symlinks; they aren't Kimi's changes.
+            "status": git(target, "status", "--short", "--untracked-files=all", "--", ".",
+                          *[f":(top,exclude){d}" for d in deps_linked]),
             "diffstat": git(target, "diff", "--stat", "HEAD", "--", "."),
         }
 
