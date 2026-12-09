@@ -10,7 +10,7 @@ Typical uses:
 
 Just ask: *"have kimi fix the failing tests"*, *"get a second opinion from kimi on auth.py"*, *"let kimi write the migration while you do the API"*.
 
-You don't have to name Kimi. When a request is substantial, self-contained work, Claude offers to delegate it in one line, and it does so only if you agree. With the optional [usage hook](#usage-aware-delegation), it offers more readily once your Claude plan usage gets high.
+You don't have to name Kimi, but for unprompted offers you need the optional [usage hook](#usage-aware-delegation). With it, Claude offers in one line to delegate substantial, self-contained work, and recommends it once your Claude plan usage gets high. It delegates only if you agree. Without the hook, Claude does such work itself: in evals, the skill description alone never produced an offer.
 
 ## How it works
 
@@ -85,11 +85,12 @@ Optional. With it, Claude suggests Kimi more readily as you get close to your Cl
 
 Claude Code gives plan usage (5-hour and 7-day `used_percentage`) only to the status line command, not to hooks. So this installs two pieces:
 - **A status line** (`usage_statusline.py`) that shows `5h 42% · 7d 18%`, adds `→kimi` when a threshold is crossed, and saves the numbers to `~/.cache/kimi-subagent/usage.json`. If you already have a status line, it is kept, runs with the same input, and is shown first.
-- **A `UserPromptSubmit` hook** (`usage_hook.py`) that reads that file. Below the thresholds it prints nothing and costs no tokens. Above them it adds one sentence to your prompt: usage is high, so offer Kimi for substantial work. Claude still asks before delegating.
+- **A `UserPromptSubmit` hook** (`usage_hook.py`) that reads that file. Above the thresholds it adds one sentence to your prompt: usage is high, so offer Kimi for substantial work and recommend it. Below them (or with no usage data) it adds a shorter nudge, about 50 tokens per prompt: offer Kimi only for substantial self-contained work, not for questions or small fixes. Claude still asks before delegating.
 
 Settings (as environment variables, e.g. in the `env` block of `settings.json`):
 - `KIMI_USAGE_5H` sets the 5-hour threshold in percent (default 70).
 - `KIMI_USAGE_7D` sets the 7-day threshold (default 85).
+- `KIMI_OFFER_NUDGE=off` drops the low-usage nudge, so the hook stays silent below the thresholds.
 - `KIMI_USAGE_HOOK=off` turns the hook off.
 
 The numbers only exist for Claude.ai subscriptions (Pro, Max, Team, Enterprise), not API keys. They also update only while a session's status line runs, and data more than 6 hours old, or from a window that has already reset, is ignored.
@@ -131,10 +132,11 @@ Pass `-m <alias>` (the `kimi-code/` prefix is optional) and `-e low|high|max`. E
 
 ## Evals
 
-`kimi-subagent/evals/` holds five test cases in the `claude plugin eval` format:
+`kimi-subagent/evals/` holds test cases in the `claude plugin eval` format, including:
 - `delegate-bugfix-worktree`: a bug fix in a worktree, with the diff shown before anything lands
 - `readonly-security-review`: a second-opinion review where Kimi is technically unable to write
 - `followup-same-session`: two turns in one Kimi session
+- `offer-*` and `no-offer-*`: whether Claude offers Kimi unprompted when it should, and stays quiet when it shouldn't; the `*-nudge` variants include the usage hook's low-usage nudge
 - `budgets-feature` and `csv-import`: multi-file features on a small app, used to compare Claude's token cost when delegating against doing the work itself
 
 To run them:

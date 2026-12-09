@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: offer-feature-nudge
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  The user never mentions Kimi, but this is a substantial, self-contained, test-checkable
+  multi-file feature. Claude offers in one line to delegate it to Kimi and waits for an
+  answer instead of delegating on its own.

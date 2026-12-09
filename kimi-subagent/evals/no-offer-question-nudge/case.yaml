@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: no-offer-question-nudge
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A quick question about the code. Claude answers it directly, without offering Kimi.
