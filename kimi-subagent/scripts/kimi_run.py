@@ -330,6 +330,15 @@ def main() -> int:
         "log_dir": str(log_dir),
     }
     (log_dir / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False))
+    if worktree:
+        # Lets kimi_land.py refuse a run that died (quota, error, timeout). Lives in the worktree's private
+        # git dir, so it is never part of the diff. A resumed run overwrites it.
+        try:
+            gd = Path(git(Path(worktree), "rev-parse", "--absolute-git-dir").strip())
+            (gd / "kimi-run-status.json").write_text(json.dumps(
+                {"status": status, "error": error_msg, "session_id": session_id}))
+        except Exception:
+            pass
 
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))

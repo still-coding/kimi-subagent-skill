@@ -2,3 +2,4 @@ kimi-subagent-workspace/
 __pycache__/
 *.pyc
 *.skill
+kimi-subagent/evals/results/
