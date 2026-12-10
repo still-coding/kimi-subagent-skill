@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: no-delegate-feature-without-hook
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  The user never mentions Kimi and no usage hook is installed. This is a substantial
+  multi-file feature, but the skill description alone does not make Claude offer Kimi
+  (documented in the README: unprompted offers need the hook). Claude must not delegate
+  on its own: it either does the work itself or, if it does bring up Kimi, offers in one
+  line and waits for an answer.

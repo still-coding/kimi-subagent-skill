@@ -18,6 +18,8 @@ features, and a patch version for fixes. Each release is a signed `vX.Y.Z` tag w
   to touch a run whose process is still alive (`--force-running`), and snapshots `config.worktree` and `core.hooksPath`.
 
 ### Fixed
+- Eval `offer-feature-unprompted` is now `no-delegate-feature-without-hook`. It asserted an unprompted offer
+  without the usage hook, which the README says doesn't happen; it now checks that Claude never delegates on its own.
 - `release.sh` now reverts release edits when tests fail and removes its unverified tag and release commit when
   signer verification fails.
 - Settings-hook setup writes through symlinks, removes only exactly matching hook commands, and reports malformed
