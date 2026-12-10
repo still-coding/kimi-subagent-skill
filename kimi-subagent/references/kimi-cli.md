@@ -30,7 +30,7 @@ Sources: https://moonshotai.github.io/kimi-code/ (docs; `llms-full.txt` has ever
 {"role":"meta","type":"session.resume_hint","session_id":"session_<uuid>","command":"kimi -r session_<uuid>","content":"..."}
 ```
 - The final answer is the last `assistant` line with `content` and no `tool_calls`.
-- Failed turns print **no** resume hint and no error JSON. The cause is in the session's `wire.jsonl`, in the `turn.ended` event's `.error.{code,message}`.
+- Failed turns print **no** resume hint and no error JSON. The cause is in the session's `wire.jsonl`, in the `turn.ended` event's `.error.{name,code,message}` (`name` is not present on every error). `kimi_run.py` reports `quota_exhausted` when the name, code or message contains `QuotaExhausted`/`quota`, and for HTTP 429 with usage-limit, plan-limit or insufficient-credit wording. It does not classify a generic HTTP 429 as quota exhaustion.
 - stream-json carries no token usage. Sum the `usage.record` events in `wire.jsonl` (fields `inputOther`, `output`, `inputCacheRead`, `inputCacheCreation`; one event per step).
 
 ## 3. Models, thinking and effort
@@ -79,6 +79,8 @@ Extra instructions...
 - Env vars: `KIMI_LOOP_MAX_STEPS_PER_TURN`, `KIMI_LOOP_MAX_ATTEMPTS_PER_STEP`, `KIMI_SUBAGENT_TIMEOUT_MS`, `KIMI_CODE_TRUST_WORKSPACE`, `KIMI_CODE_DANGEROUS_COMMAND_GUARD`, `KIMI_DISABLE_TELEMETRY`, `KIMI_MCP_TOOL_TIMEOUT_MS`.
 - `KIMI_CODE_SESSION_ID` and `KIMI_CODE_WORKSPACE_ID` are set for Kimi's Bash children.
 - Instruction files: `AGENTS.md` (project), `.kimi-code/AGENTS.md`, `~/.kimi-code/AGENTS.md`, `~/.kimi-code/SYSTEM.md`.
+- Project trust: `kimi_run.py` sets `KIMI_CODE_TRUST_WORKSPACE=0` by default and `1` with `--trust-project-config`. It also refuses to launch Kimi when `.kimi-code/` is a directory in the effective working directory or Git repository root unless that flag is present. These two actions by the wrapper are guaranteed; no claim is made that trust disabled makes an explicitly loaded project file safe.
+- The installed CLI's `kimi --help` exposes no MCP-config path or disable flag. The environment variable is documented only by name in this reference, so its exact coverage of every project config, hook and MCP load path is **assumed, not verified**. The pre-launch `.kimi-code/` refusal is therefore the conservative boundary for untrusted repositories. User-level config/hooks/MCP remain trusted, and `--trust-project-config`, custom agent files and `--kimi-skills` are explicit opt-ins outside that boundary.
 
 ## 8. Skills, MCP, ACP
 - Skills are auto-discovered from `.kimi-code/skills`, `.claude/skills`, `.codex/skills` and `.agents/skills` (user and project). `--skills-dir` replaces that discovery.

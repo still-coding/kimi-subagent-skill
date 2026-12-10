@@ -48,6 +48,7 @@ class SelfUpdateTests(unittest.TestCase):
         script.parent.mkdir(parents=True)
         shutil.copy2(SELF_UPDATE, script)
         shutil.copy2(SETUP_HOOK, script.with_name("setup_usage_hook.py"))
+        (self.seed / "kimi-subagent" / "VERSION").write_text("1.0.0\n")
         (self.seed / "version.txt").write_text("initial\n")
         self.git(self.seed, "add", ".")
         self.git(self.seed, "commit", "-q", "-m", "initial")
@@ -106,12 +107,13 @@ class SelfUpdateTests(unittest.TestCase):
             text=True,
         )
 
-    def commit_upstream(self, signed=True, other_key=False):
+    def commit_upstream(self, signed=True, other_key=False, version_file=None):
         self.upstream_change += 1
         tag = f"v1.0.{self.upstream_change}"
         path = self.seed / f"upstream-{self.upstream_change}.txt"
         path.write_text(f"change {self.upstream_change}\n")
-        self.git(self.seed, "add", path.name)
+        (self.seed / "kimi-subagent" / "VERSION").write_text(f"{version_file or tag[1:]}\n")
+        self.git(self.seed, "add", path.name, "kimi-subagent/VERSION")
         self.git(self.seed, "commit", "-q", "-m", f"upstream {self.upstream_change}")
         self.git(self.seed, "push", "-q", "origin", "HEAD")
         if other_key:
@@ -165,6 +167,35 @@ class SelfUpdateTests(unittest.TestCase):
         self.assert_current_tag(tag)
         self.assertIn("v1.0.0..v1.0.1", self.log_text())
 
+    def test_renamed_old_tag_is_rejected_and_logged(self):
+        old_tag_object = self.git(self.upstream, "rev-parse", "refs/tags/v1.0.0").stdout.strip()
+        self.git(self.upstream, "update-ref", "refs/tags/v99.0.0", old_tag_object)
+        before = self.git(self.clone, "rev-parse", "HEAD").stdout.strip()
+        self.run_update()
+        after = self.git(self.clone, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(after, before)
+        self.assertIn("tag v99.0.0 has mismatched tag header v1.0.0", self.log_text())
+
+    def test_lower_signed_version_is_ignored(self):
+        path = self.seed / "lower.txt"
+        path.write_text("lower\n")
+        (self.seed / "kimi-subagent" / "VERSION").write_text("0.9.9\n")
+        self.git(self.seed, "add", "lower.txt", "kimi-subagent/VERSION")
+        self.git(self.seed, "commit", "-q", "-m", "lower release")
+        self.git(self.seed, "tag", "-s", "v0.9.9", "-m", "v0.9.9")
+        self.git(self.seed, "push", "-q", "origin", "HEAD", "v0.9.9")
+        self.run_update()
+        self.assertFalse((self.clone / "lower.txt").exists())
+        self.assert_current_tag("v1.0.0")
+        self.assertIn("no verified v* tag newer than v1.0.0", self.log_text())
+
+    def test_version_file_mismatch_is_rejected(self):
+        expected, tag = self.commit_upstream(version_file="9.9.9")
+        self.run_update()
+        self.assertFalse(expected.exists())
+        self.assert_current_tag("v1.0.0")
+        self.assertIn(f"tag {tag} does not match kimi-subagent/VERSION", self.log_text())
+
     def test_unsigned_tag_is_skipped(self):
         expected, tag = self.commit_upstream(signed=False)
         self.run_update()
@@ -179,7 +210,10 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertFalse(expected.exists())
         self.assert_current_tag("v1.0.0")
         self.assertIn(tag, self.log_text())
-        self.assertIn("unsigned or unverifiable", self.log_text())
+        self.assertIn(
+            "signed by an untrusted key; re-pin with install.sh --signer",
+            self.log_text(),
+        )
 
     def test_dirty_tree_is_skipped(self):
         expected, _ = self.commit_upstream()
@@ -243,6 +277,36 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertEqual(pinned.read_text(), self.allowed_line(self.key))
         skill = self.home / ".claude" / "skills" / "kimi-subagent"
         self.assertEqual(skill.resolve(), clone / "kimi-subagent")
+
+    def test_install_rejects_renamed_old_tag(self):
+        old_tag_object = self.git(self.upstream, "rev-parse", "refs/tags/v1.0.0").stdout.strip()
+        self.git(self.upstream, "update-ref", "refs/tags/v99.0.0", old_tag_object)
+        expected_head = self.git(self.upstream, "rev-parse", "v1.0.0^{commit}").stdout.strip()
+        env = self.install_env("renamed-tag-install")
+        signer = self.base / "renamed-tag-signers"
+        signer.write_text(self.allowed_line(self.key))
+        completed = self.run_install(
+            ["--auto-update", str(self.upstream), "--signer", str(signer)], env
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("mismatched tag header 'v1.0.0'", completed.stderr)
+        clone = Path(env["XDG_DATA_HOME"]) / "kimi-subagent-skill"
+        actual_head = self.git(clone, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(actual_head, expected_head)
+
+    def test_install_rejects_version_file_mismatch(self):
+        expected, tag = self.commit_upstream(version_file="9.9.9")
+        env = self.install_env("version-mismatch-install")
+        signer = self.base / "version-mismatch-signers"
+        signer.write_text(self.allowed_line(self.key))
+        completed = self.run_install(
+            ["--auto-update", str(self.upstream), "--signer", str(signer)], env
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn(f"skipping tag {tag}: kimi-subagent/VERSION does not match", completed.stderr)
+        clone = Path(env["XDG_DATA_HOME"]) / "kimi-subagent-skill"
+        self.assertFalse((clone / expected.name).exists())
+        self.assertEqual((clone / "kimi-subagent" / "VERSION").read_text(), "1.0.0\n")
 
     def test_install_without_trusted_signer_fails_clearly(self):
         env = self.install_env("no-signer")

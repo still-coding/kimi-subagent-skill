@@ -4,16 +4,79 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, NamedTuple, Optional, Tuple
 
 MARKER = ".kimi-skill-auto-update"
 CHECK_INTERVAL_SECONDS = 6 * 60 * 60
 GIT_TIMEOUT_SECONDS = 30
+SEMVER_PART = re.compile(r"^[0-9A-Za-z-]+$")
+
+
+class Version(NamedTuple):
+    major: int
+    minor: int
+    patch: int
+    prerelease: Optional[Tuple[str, ...]]
+
+
+class TagInfo(NamedTuple):
+    name: str
+    commit: str
+    version: Version
+
+
+def parse_version(tag: str) -> Optional[Version]:
+    if not tag.startswith("v") or tag.count("+") > 1:
+        return None
+    core_and_pre, build_separator, build = tag[1:].partition("+")
+    if (build_separator and not build) or (
+        build and any(not SEMVER_PART.match(part) for part in build.split("."))
+    ):
+        return None
+    core, separator, prerelease = core_and_pre.partition("-")
+    parts = core.split(".")
+    if len(parts) != 3 or any(
+        not part.isdigit() or (len(part) > 1 and part.startswith("0")) for part in parts
+    ):
+        return None
+    pre = None
+    if separator:
+        pre = tuple(prerelease.split("."))
+        if any(
+            not SEMVER_PART.match(part)
+            or (part.isdigit() and len(part) > 1 and part.startswith("0"))
+            for part in pre
+        ):
+            return None
+    return Version(*(int(part) for part in parts), pre)
+
+
+def compare_versions(left: Version, right: Version) -> int:
+    left_core = left[:3]
+    right_core = right[:3]
+    if left_core != right_core:
+        return 1 if left_core > right_core else -1
+    if left.prerelease is None or right.prerelease is None:
+        if left.prerelease == right.prerelease:
+            return 0
+        return 1 if left.prerelease is None else -1
+    for left_part, right_part in zip(left.prerelease, right.prerelease):
+        if left_part == right_part:
+            continue
+        if left_part.isdigit() and right_part.isdigit():
+            return 1 if int(left_part) > int(right_part) else -1
+        if left_part.isdigit() != right_part.isdigit():
+            return -1 if left_part.isdigit() else 1
+        return 1 if left_part > right_part else -1
+    if len(left.prerelease) == len(right.prerelease):
+        return 0
+    return 1 if len(left.prerelease) > len(right.prerelease) else -1
 
 
 def repository_root() -> Path:
@@ -73,10 +136,25 @@ def head(repo: Path) -> Optional[str]:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def current_tag(repo: Path) -> Optional[str]:
-    result = git(repo, ["tag", "--points-at", "HEAD", "--list", "v*", "--sort=-version:refname"])
-    tags = result.stdout.splitlines() if result.returncode == 0 else []
-    return tags[0] if tags else None
+def tag_info(repo: Path, tag: str) -> Tuple[Optional[TagInfo], Optional[str]]:
+    result = git(repo, ["cat-file", "tag", f"refs/tags/{tag}"])
+    if result.returncode != 0:
+        return None, "is not an annotated tag"
+    headers = {}
+    for line in result.stdout.splitlines():
+        if not line:
+            break
+        key, separator, value = line.partition(" ")
+        if separator and key in {"object", "type", "tag"}:
+            headers[key] = value
+    if headers.get("tag") != tag:
+        return None, f"has mismatched tag header {headers.get('tag') or '(missing)'}"
+    if headers.get("type") != "commit" or not headers.get("object"):
+        return None, "does not point directly to a commit"
+    version = parse_version(tag)
+    if version is None:
+        return None, "is not a valid v-prefixed semantic version"
+    return TagInfo(tag, headers["object"], version), None
 
 
 def verify_tag(repo: Path, tag: str, signers: Path) -> subprocess.CompletedProcess:
@@ -86,9 +164,31 @@ def verify_tag(repo: Path, tag: str, signers: Path) -> subprocess.CompletedProce
             "-c",
             f"gpg.ssh.allowedSignersFile={signers}",
             "verify-tag",
-            tag,
+            f"refs/tags/{tag}",
         ],
     )
+
+
+def tagged_version_matches(repo: Path, info: TagInfo) -> bool:
+    path = f"{info.commit}:kimi-subagent/VERSION"
+    exists = git(repo, ["cat-file", "-e", path])
+    if exists.returncode != 0:
+        return True
+    contents = git(repo, ["show", path])
+    return contents.returncode == 0 and contents.stdout.strip() == info.name[1:]
+
+
+def current_tag(repo: Path, signers: Path) -> Optional[TagInfo]:
+    result = git(repo, ["tag", "--points-at", "HEAD", "--list", "v*", "--sort=-version:refname"])
+    tags = result.stdout.splitlines() if result.returncode == 0 else []
+    current_head = head(repo)
+    for tag in tags:
+        info, error = tag_info(repo, tag)
+        if error or info.commit != current_head:
+            continue
+        if verify_tag(repo, tag, signers).returncode == 0 and tagged_version_matches(repo, info):
+            return info
+    return None
 
 
 def update(repo: Path) -> None:
@@ -106,9 +206,9 @@ def update(repo: Path) -> None:
             log(f"skipped: no trusted signer file at {signers}")
             return
 
-        current = current_tag(repo)
+        current = current_tag(repo, signers)
         if current is None:
-            log("skipped: HEAD is not at a v* release tag")
+            log("skipped: HEAD is not at a verified v* release tag")
             return
 
         before = head(repo)
@@ -127,23 +227,39 @@ def update(repo: Path) -> None:
             return
 
         for tag in listed.stdout.splitlines():
-            if tag == current:
-                log(f"updated: already up to date at {current}")
-                return
+            info, error = tag_info(repo, tag)
+            if error:
+                if error == "is not an annotated tag":
+                    log(f"skipped: tag {tag} is unsigned or unverifiable: {error}")
+                else:
+                    log(f"skipped: tag {tag} {error}")
+                continue
             verified = verify_tag(repo, tag, signers)
             if verified.returncode != 0:
-                log(f"skipped: tag {tag} is unsigned or unverifiable: {output_detail(verified)}")
+                detail = output_detail(verified)
+                if "no principal matched" in detail.lower():
+                    log(
+                        f"skipped: tag {tag} is signed by an untrusted key; "
+                        "re-pin with install.sh --signer"
+                    )
+                else:
+                    log(f"skipped: tag {tag} is unsigned or unverifiable: {detail}")
+                continue
+            if compare_versions(info.version, current.version) <= 0:
+                continue
+            if not tagged_version_matches(repo, info):
+                log(f"skipped: tag {tag} does not match kimi-subagent/VERSION")
                 continue
 
-            checked_out = git(repo, ["checkout", "--quiet", "--detach", f"refs/tags/{tag}"])
+            checked_out = git(repo, ["checkout", "--quiet", "--detach", info.commit])
             if checked_out.returncode != 0:
                 log(f"failed: could not check out {tag}: {output_detail(checked_out)}")
                 return
             after = head(repo)
-            log(f"updated: {current}..{tag} ({before or 'unknown'}..{after or 'unknown'})")
+            log(f"updated: {current.name}..{tag} ({before or 'unknown'}..{after or 'unknown'})")
             return
 
-        log(f"updated: no verified v* tag newer than {current}")
+        log(f"updated: no verified v* tag newer than {current.name}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"failed: {exc}")
 

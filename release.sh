@@ -39,13 +39,29 @@ log.write_text(text.replace("## Unreleased\n", f"## Unreleased\n\n## {version} -
 PY
 printf '%s\n' "$VERSION" > kimi-subagent/VERSION
 
-python3 -m unittest discover -s tests -q 2>&1 | tail -3
-python3 -m unittest discover -s tests -q >/dev/null 2>&1 || { git checkout -- CHANGELOG.md kimi-subagent/VERSION; die "tests failed; release reverted"; }
+set +e
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q 2>&1 | tail -3
+TEST_STATUS=${PIPESTATUS[0]}
+set -e
+if [ "$TEST_STATUS" -ne 0 ]; then
+  git checkout -- CHANGELOG.md kimi-subagent/VERSION
+  die "tests failed; release reverted"
+fi
 
 git add CHANGELOG.md kimi-subagent/VERSION
 git commit -q -m "Release $TAG"
+RELEASE_COMMIT="$(git rev-parse HEAD)"
 git tag -s "$TAG" -m "$TAG"
-git -c gpg.ssh.allowedSignersFile=ALLOWED_SIGNERS verify-tag "$TAG" || die "tag $TAG does not verify against ALLOWED_SIGNERS"
+if ! git -c gpg.ssh.allowedSignersFile=ALLOWED_SIGNERS verify-tag "$TAG"; then
+  git tag -d "$TAG" >/dev/null
+  if [ "$(git rev-parse HEAD)" = "$RELEASE_COMMIT" ] && \
+    [ "$(git log -1 --format=%s)" = "Release $TAG" ]; then
+    git reset --hard HEAD~1
+  else
+    die "tag $TAG did not verify; tag deleted, but HEAD is no longer the release commit"
+  fi
+  die "tag $TAG does not verify against ALLOWED_SIGNERS; release reverted"
+fi
 echo "released $TAG at $(git rev-parse --short HEAD)"
 
 if [ "$PUSH" = --push ]; then

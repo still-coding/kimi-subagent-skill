@@ -10,8 +10,9 @@
 Junk (__pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache) and dependency directories
 (node_modules, .venv, venv) are left out of the patch.
 Refuses to apply a run that did not finish cleanly (quota, error, timeout: its report may be missing and
-its changes unreviewed) unless you pass --force. Always lists packaging/config changes and new untracked
-folders first, since those are where unrequested workarounds hide (package.json, lockfiles, CI, vendor/).
+its changes unreviewed) unless you pass --force. A live running process requires --force-running even with
+--force. Always lists packaging/config changes and new untracked folders first, since those are where
+unrequested workarounds hide (package.json, lockfiles, CI, vendor/).
 Prints the main checkout's `git status --short` and `git diff --stat` afterwards.
 """
 from __future__ import annotations
@@ -33,7 +34,9 @@ PACKAGING = [
     "poetry.lock", "uv.lock", "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "Gemfile*", "composer.*",
     "pom.xml", "build.gradle*", "Makefile", "Dockerfile*", "docker-compose*", "*.config.js", "*.config.ts",
     "*.config.mjs", "*.config.cjs", "tsconfig*.json", "babel.config.*", ".babelrc*", "tox.ini",
-    ".github/*", ".gitlab-ci*", ".circleci/*", "Jenkinsfile", ".pre-commit-config.yaml", "*.gemspec",
+    ".claude/*", ".kimi-code/*", ".husky/*", ".envrc", ".vscode/*", ".idea/*", ".gitattributes",
+    ".gitmodules", ".github/*", ".gitlab-ci*", ".circleci/*", "Jenkinsfile", ".pre-commit-config.yaml",
+    "*.gemspec",
 ]
 
 
@@ -45,8 +48,25 @@ def git(cwd, *args, check=True, input=None):
     return r
 
 
+def process_alive(identifier, *, group: bool = False) -> bool:
+    if not isinstance(identifier, int) or isinstance(identifier, bool) or identifier <= 0:
+        return False
+    try:
+        if group:
+            os.killpg(identifier, 0)
+        else:
+            os.kill(identifier, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def run_status(wt: Path) -> dict:
-    """The recorded state, including a missing status and whether a running pid is alive."""
+    """The recorded state, including a missing status and whether a running process is alive."""
     gd = git(wt, "rev-parse", "--absolute-git-dir", check=False).stdout.strip()
     try:
         status = json.loads((Path(gd) / "kimi-run-status.json").read_text())
@@ -55,12 +75,9 @@ def run_status(wt: Path) -> dict:
     if not isinstance(status, dict):
         return {"status": "missing", "error": "kimi-run-status.json does not contain an object"}
     if status.get("status") == "running":
-        pid = status.get("pid")
-        try:
-            os.kill(pid, 0)
-            status["pid_alive"] = True
-        except (OSError, TypeError, ValueError):
-            status["pid_alive"] = False
+        status["pid_alive"] = process_alive(status.get("pid"))
+        status["pgid_alive"] = process_alive(status.get("pgid"), group=True)
+        status["process_alive"] = status["pid_alive"] or status["pgid_alive"]
     return status
 
 
@@ -102,13 +119,26 @@ def main() -> int:
                     help="let git apply fall back to a three-way merge")
     ap.add_argument("--force", action="store_true",
                     help="apply despite an unfinished run or Git/dependency safety changes")
+    ap.add_argument("--force-running", action="store_true",
+                    help="apply or discard even while the recorded Kimi process is still alive")
     args = ap.parse_args()
 
     wt = Path(args.worktree).expanduser().resolve()
-    common = Path(git(wt, "rev-parse", "--git-common-dir").stdout.strip())
-    if not common.is_absolute():
-        common = (wt / common).resolve()
-    main_repo = common.parent
+    rs = run_status(wt)
+    live_running = rs.get("status") == "running" and rs.get("process_alive")
+    if live_running and not args.force_running:
+        print(f"WARNING: this Kimi run ended with status 'running': {rs.get('error') or 'no error text'}\n"
+              "  Its final report may be missing, so its changes are unreviewed and any workarounds unreported.")
+        sys.exit("kimi_land: refusing a running Kimi process whose recorded pid/pgid is still alive. "
+                 "Wait for it to finish, or re-run with --force-running after reviewing the risk.")
+    if rs.get("repo_root"):
+        main_repo = Path(rs["repo_root"]).expanduser().resolve()
+    else:
+        worktrees = git(wt, "worktree", "list", "--porcelain").stdout.splitlines()
+        first = next((line[len("worktree "):] for line in worktrees if line.startswith("worktree ")), None)
+        if not first:
+            sys.exit("kimi_land: could not determine the main checkout from git worktree list")
+        main_repo = Path(first).resolve()
     if main_repo == wt:
         sys.exit("kimi_land: that path is the main checkout, not a worktree")
 
@@ -117,8 +147,7 @@ def main() -> int:
         print(f"discarded {wt}")
         return 0
 
-    rs = run_status(wt)
-    unfinished = rs.get("status") != "ok"
+    unfinished = rs.get("status") != "ok" and not live_running
     if unfinished:
         print(f"WARNING: this Kimi run ended with status '{rs.get('status')}': {rs.get('error') or 'no error text'}\n"
               "  Its final report may be missing, so its changes are unreviewed and any workarounds unreported.")

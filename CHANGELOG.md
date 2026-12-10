@@ -7,9 +7,31 @@ features, and a patch version for fixes. Each release is a signed `vX.Y.Z` tag w
 
 ## Unreleased
 
+### Security
+- Auto-update installation and updates now reject renamed or non-commit tag objects, enforce semantic-version
+  rollback protection, verify the current tag at `HEAD`, and check tagged `kimi-subagent/VERSION` values.
+- Update logs identify releases signed by untrusted keys and explain how to re-pin after signing-key rotation.
+- Read mode has no web access by default (`kimi_run.py --web` opts in). Kimi runs with workspace trust off, and
+  `kimi_run.py` refuses a repo with its own `.kimi-code/` config unless `--trust-project-config`.
+- Linked dependency dirs are fingerprinted recursively; changes (or a partial scan) block landing without `--force`.
+- `kimi_land.py` flags auto-executing paths (`.claude/`, `.husky/`, `.envrc`, `.vscode/`, `.github/`, ...), refuses
+  to touch a run whose process is still alive (`--force-running`), and snapshots `config.worktree` and `core.hooksPath`.
+
+### Fixed
+- `release.sh` now reverts release edits when tests fail and removes its unverified tag and release commit when
+  signer verification fails.
+- Settings-hook setup writes through symlinks, removes only exactly matching hook commands, and reports malformed
+  hook containers without changing `settings.json`.
+- Quota exhaustion is detected from the error's name, code or message.
+- `kimi_land.py` applies to the recorded repo root, so submodules and `--separate-git-dir` repos land correctly.
+- Resumed in-place write sessions keep the write slot and git safety snapshot.
+- SKILL.md: expired-token guidance matches `kimi_quota.py` (run once with `--token-refresh`).
+
 ### Added
 - `kimi-subagent/VERSION`, this changelog, `scripts/skill_version.py` (also `kimi_run.py --version`)
   and `release.sh`.
+- Live evals can install the real usage hook (`usage_hook: low|high|off`), report fresh input, cache and output
+  tokens separately with cost as the main comparison, and three trigger cases check when the skill is used.
 
 ## 1.0.1 - 2026-12-10
 

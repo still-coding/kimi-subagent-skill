@@ -85,6 +85,37 @@ class ReleaseScriptTests(unittest.TestCase):
         run(["git", "-c", "gpg.ssh.allowedSignersFile=ALLOWED_SIGNERS", "verify-tag", "v1.1.0"], self.repo)
         self.assertEqual(run(["git", "log", "-1", "--format=%s"], self.repo).stdout.strip(), "Release v1.1.0")
 
+    def test_failing_tests_revert_version_changelog_and_commit(self):
+        (self.repo / "tests" / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.fail('release test failure')\n"
+        )
+        run(["git", "commit", "-qam", "make tests fail"], self.repo)
+        original_head = run(["git", "rev-parse", "HEAD"], self.repo).stdout.strip()
+        original_log = (self.repo / "CHANGELOG.md").read_text()
+        done = self.release("1.1.0")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("tests failed; release reverted", done.stderr)
+        self.assertEqual((self.repo / "kimi-subagent" / "VERSION").read_text(), "1.0.0\n")
+        self.assertEqual((self.repo / "CHANGELOG.md").read_text(), original_log)
+        self.assertEqual(run(["git", "rev-parse", "HEAD"], self.repo).stdout.strip(), original_head)
+        self.assertEqual(run(["git", "status", "--porcelain"], self.repo).stdout, "")
+        self.assertFalse(run(["git", "tag", "--list", "v1.1.0"], self.repo).stdout.strip())
+
+    def test_untrusted_signer_removes_tag_and_release_commit(self):
+        other_key = self.repo.parent / "other-key"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other_key)], self.repo)
+        run(["git", "config", "user.signingkey", str(other_key)], self.repo)
+        original_head = run(["git", "rev-parse", "HEAD"], self.repo).stdout.strip()
+        original_log = (self.repo / "CHANGELOG.md").read_text()
+        done = self.release("1.1.0")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("release reverted", done.stderr)
+        self.assertEqual(run(["git", "rev-parse", "HEAD"], self.repo).stdout.strip(), original_head)
+        self.assertFalse(run(["git", "tag", "--list", "v1.1.0"], self.repo).stdout.strip())
+        self.assertEqual((self.repo / "kimi-subagent" / "VERSION").read_text(), "1.0.0\n")
+        self.assertEqual((self.repo / "CHANGELOG.md").read_text(), original_log)
+        self.assertEqual(run(["git", "status", "--porcelain"], self.repo).stdout, "")
+
     def test_refuses_version_not_newer(self):
         done = self.release("0.9.0")
         self.assertNotEqual(done.returncode, 0)

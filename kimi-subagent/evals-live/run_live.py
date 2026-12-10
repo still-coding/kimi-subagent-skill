@@ -25,6 +25,8 @@ DEFAULT_RESULTS_DIR = CASES_DIR / "results"
 NON_GIT_CASES = {"followup-same-session"}
 JUDGE_TIMEOUT_SECONDS = 300
 BASELINE_SYSTEM_NOTE = "do the task yourself; Kimi is unavailable"
+USAGE_HOOK_SCRIPT = SKILL_DIR / "scripts" / "usage_hook.py"
+USAGE_HOOK_MODES = {"low", "high", "off"}
 HOOK_RE = re.compile(
     r"<user-prompt-submit-hook>\s*(.*?)\s*</user-prompt-submit-hook>",
     re.DOTALL,
@@ -39,6 +41,7 @@ class Case:
     expected_outcome: str
     prompt: str
     hook: Optional[str]
+    usage_hook: str
     max_turns: int
     timeout_seconds: int
     allowed_tools: List[str]
@@ -149,6 +152,9 @@ def load_case(path: Path) -> Case:
     graders = sorted((path / "graders").glob("*.md"))
     if not graders:
         raise ValueError(f"{path.name}: no graders found")
+    usage_hook = str(metadata.get("usage_hook", "off")).lower()
+    if usage_hook not in USAGE_HOOK_MODES:
+        raise ValueError(f"{path.name}: usage_hook must be low, high, or off")
     return Case(
         name=name,
         path=path,
@@ -156,6 +162,7 @@ def load_case(path: Path) -> Case:
         expected_outcome=str(data.get("expected_outcome") or "").strip(),
         prompt=prompt,
         hook=hook,
+        usage_hook=usage_hook,
         max_turns=int(metadata["max_turns"]),
         timeout_seconds=int(metadata["timeout_seconds"]),
         allowed_tools=list(allowed_tools),
@@ -259,6 +266,50 @@ def parse_judge_answer(text: str) -> Dict[str, Any]:
                 return {"pass": value["pass"], "reason": value["reason"]}
     excerpt = text.strip()[:500] or "(empty response)"
     return {"pass": False, "reason": f"Unparseable judge answer: {excerpt}"}
+
+
+def configure_usage_hook(
+    case: Case, work_dir: Path, env: Dict[str, str]
+) -> Tuple[Path, Path]:
+    settings_path = work_dir / ".claude" / "settings.json"
+    cache_path = (
+        work_dir / ".claude" / "cache" / "kimi-subagent" / "usage.json"
+    )
+    env["XDG_CACHE_HOME"] = str(work_dir / ".claude" / "cache")
+    env["KIMI_USAGE_HOOK"] = "off" if case.usage_hook == "off" else "on"
+    if case.usage_hook == "off":
+        return settings_path, cache_path
+
+    command = shlex.join(["python3", str(USAGE_HOOK_SCRIPT)])
+    settings = {
+        "hooks": {
+            "UserPromptSubmit": [
+                {
+                    "hooks": [
+                        {"type": "command", "command": command, "timeout": 5}
+                    ]
+                }
+            ]
+        }
+    }
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n")
+
+    now = time.time()
+    cache = {
+        "updated_at": now,
+        "five_hour": {
+            "used_percentage": 84 if case.usage_hook == "high" else 10,
+            "resets_at": now + 72 * 60,
+        },
+        "seven_day": {
+            "used_percentage": 20,
+            "resets_at": now + 24 * 3600,
+        },
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps(cache, indent=2) + "\n")
+    return settings_path, cache_path
 
 
 def build_run_command(case: Case, model: Optional[str], baseline: bool = False) -> List[str]:
@@ -619,6 +670,11 @@ def run_one(
     git: Optional[List[str]] = None
     trace_events: List[Dict[str, Any]] = []
     transcript = "(not run)"
+    hook_deliveries = []
+    if case.usage_hook != "off" and not baseline:
+        hook_deliveries.append("project-settings")
+    if case.hook:
+        hook_deliveries.append("append-system-prompt")
     result: Dict[str, Any] = {
         "case": case.name,
         "run": run_number,
@@ -629,17 +685,26 @@ def run_one(
         "skill_source": None if baseline else str(SKILL_DIR),
         "skill_link": str(work_dir / ".claude" / "skills" / "kimi-subagent"),
         "skill_trace_confirmed": None if args.dry_run or baseline else False,
-        "hook_delivery": "append-system-prompt" if case.hook else None,
+        "hook_delivery": "+".join(hook_deliveries) or None,
+        "usage_hook": "off" if baseline else case.usage_hook,
+        "usage_hook_settings": None,
+        "usage_cache": None,
         "baseline_system_note": BASELINE_SYSTEM_NOTE if baseline else None,
         "graders": [],
     }
     env = dict(os.environ)
+    env["XDG_CACHE_HOME"] = str(work_dir / ".claude" / "cache")
     env["KIMI_USAGE_HOOK"] = "off"
 
     print(f"\n[{case.name} {arm} run {run_number}] work dir: {work_dir}")
     try:
         git, use_repo = scaffold_case(case, work_dir, run_dir, link_skill=not baseline)
         result["git_repo"] = use_repo
+        if not baseline:
+            settings_path, cache_path = configure_usage_hook(case, work_dir, env)
+            if case.usage_hook != "off":
+                result["usage_hook_settings"] = str(settings_path)
+                result["usage_cache"] = str(cache_path)
         command = build_run_command(case, args.model, baseline=baseline)
         result["command"] = command
         if baseline:
@@ -751,9 +816,14 @@ def run_one(
     return result
 
 
+def usage_tokens(usage: Dict[str, Any], key: str) -> int:
+    value = usage.get(key)
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
 def token_total(usage: Dict[str, Any]) -> int:
-    return int(
-        sum(value for key, value in usage.items() if key.endswith("_tokens") and isinstance(value, (int, float)))
+    return usage_tokens(usage, "input_tokens") + usage_tokens(
+        usage, "cache_read_input_tokens"
     )
 
 
@@ -763,12 +833,20 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
         "run",
         "graders",
         "passed",
+        "fresh input",
+        "cache read",
+        "cache write",
+        "output",
         "tokens",
         "cost USD",
     ]
     rows: List[List[str]] = []
     passed = 0
     total = 0
+    fresh_input = 0
+    cache_read = 0
+    cache_write = 0
+    output = 0
     tokens = 0
     cost = 0.0
     have_cost = False
@@ -782,7 +860,15 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
         passed += run_passed
         total += len(graded)
         usage = result.get("usage") or {}
+        run_fresh_input = usage_tokens(usage, "input_tokens")
+        run_cache_read = usage_tokens(usage, "cache_read_input_tokens")
+        run_cache_write = usage_tokens(usage, "cache_creation_input_tokens")
+        run_output = usage_tokens(usage, "output_tokens")
         run_tokens = token_total(usage)
+        fresh_input += run_fresh_input
+        cache_read += run_cache_read
+        cache_write += run_cache_write
+        output += run_output
         tokens += run_tokens
         run_cost = result.get("total_cost_usd")
         if run_cost is not None:
@@ -795,6 +881,10 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
             str(result["run"]),
             grades,
             f"{run_passed}/{len(graded)}" if graded else "-",
+            str(run_fresh_input) if usage else "-",
+            str(run_cache_read) if usage else "-",
+            str(run_cache_write) if usage else "-",
+            str(run_output) if usage else "-",
             str(run_tokens) if usage else "-",
             f"{run_cost:.6f}" if run_cost is not None else "-",
         ])
@@ -803,6 +893,10 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
         "",
         "",
         f"{passed}/{total}" if total else "-",
+        str(fresh_input) if fresh_input else "-",
+        str(cache_read) if cache_read else "-",
+        str(cache_write) if cache_write else "-",
+        str(output) if output else "-",
         str(tokens) if tokens else "-",
         f"{cost:.6f}" if have_cost else "-",
     ]
@@ -812,6 +906,10 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
     print("-+-".join("-" * width for width in widths))
     for row in rows:
         print(" | ".join(row[index].ljust(widths[index]) for index in range(len(headers))))
+    print(
+        "\nBillable-equivalent tokens = fresh input + cache reads; "
+        "cache writes and output are shown separately. Use cost USD for billing comparisons."
+    )
     if has_baseline:
         print_baseline_comparison(results)
     if dry_run:
@@ -835,10 +933,10 @@ def mean_cost(results: List[Dict[str, Any]]) -> Optional[float]:
 def print_baseline_comparison(results: List[Dict[str, Any]]) -> None:
     headers = [
         "case",
-        "delegated tokens (mean)",
-        "baseline tokens (mean)",
         "delegated cost USD (mean)",
         "baseline cost USD (mean)",
+        "delegated tokens (mean)",
+        "baseline tokens (mean)",
     ]
     case_names = list(dict.fromkeys(result["case"] for result in results))
     rows: List[List[str]] = []
@@ -854,13 +952,13 @@ def print_baseline_comparison(results: List[Dict[str, Any]]) -> None:
         baseline_cost = mean_cost(baseline)
         rows.append([
             case_name,
-            f"{delegated_tokens:.1f}" if delegated_tokens is not None else "-",
-            f"{baseline_tokens:.1f}" if baseline_tokens is not None else "-",
             f"{delegated_cost:.6f}" if delegated_cost is not None else "-",
             f"{baseline_cost:.6f}" if baseline_cost is not None else "-",
+            f"{delegated_tokens:.1f}" if delegated_tokens is not None else "-",
+            f"{baseline_tokens:.1f}" if baseline_tokens is not None else "-",
         ])
     widths = [max(len(row[index]) for row in [headers] + rows) for index in range(len(headers))]
-    print("\nClaude usage by arm (mean over runs):")
+    print("\nClaude cost and usage by arm (mean over runs):")
     print(" | ".join(headers[index].ljust(widths[index]) for index in range(len(headers))))
     print("-+-".join("-" * width for width in widths))
     for row in rows:

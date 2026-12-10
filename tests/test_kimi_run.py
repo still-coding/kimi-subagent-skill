@@ -1,6 +1,8 @@
 import fcntl
+import io
 import json
 import os
+import runpy
 import signal
 import stat
 import subprocess
@@ -8,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +24,8 @@ import subprocess
 import time
 from pathlib import Path
 
-record = {"cwd": os.getcwd(), "argv": os.sys.argv[1:], "pid": os.getpid()}
+record = {"cwd": os.getcwd(), "argv": os.sys.argv[1:], "pid": os.getpid(),
+          "trust_workspace": os.environ.get("KIMI_CODE_TRUST_WORKSPACE")}
 calls = os.environ.get("FAKE_KIMI_CALLS")
 if calls:
     with open(calls, "a") as stream:
@@ -36,6 +39,8 @@ dep_file = os.environ.get("FAKE_KIMI_DEP_FILE")
 if dep_file:
     with open(dep_file, "a") as stream:
         stream.write("changed by fake kimi\\n")
+if os.environ.get("FAKE_KIMI_GIT_CONFIG_WORKTREE"):
+    subprocess.run(["git", "config", "--worktree", "kimi.test", "changed"], check=True)
 commit_file = os.environ.get("FAKE_KIMI_COMMIT")
 if commit_file:
     Path(commit_file).write_text("committed by fake kimi\\n")
@@ -46,6 +51,14 @@ if os.environ.get("FAKE_KIMI_AMBIGUOUS"):
         session = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "wd_fake" / name
         session.mkdir(parents=True)
         (session / "state.json").write_text(json.dumps({"cwd": os.getcwd(), "createdAt": time.time() * 1000}))
+error = os.environ.get("FAKE_KIMI_ERROR")
+if error:
+    session = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "wd_fake" / ("session_" + str(os.getpid()))
+    (session / "agents" / "main").mkdir(parents=True)
+    (session / "state.json").write_text(json.dumps({"cwd": os.getcwd(), "createdAt": time.time() * 1000}))
+    event = {"type": "turn.ended", "time": time.time() * 1000, "reason": "error", "error": json.loads(error)}
+    (session / "agents" / "main" / "wire.jsonl").write_text(json.dumps(event) + "\\n")
+    os.sys.exit(1)
 print(json.dumps({"role": "assistant", "content": "fake final"}), flush=True)
 if not os.environ.get("FAKE_KIMI_NO_HINT"):
     print(json.dumps({
@@ -139,7 +152,7 @@ class KimiRunTests(unittest.TestCase):
     @contextmanager
     def hold_all_slots(self):
         lock_dir = self.logs / "kimi-runs" / "write-locks"
-        lock_dir.mkdir(parents=True)
+        lock_dir.mkdir(parents=True, exist_ok=True)
         streams = []
         try:
             for index in range(2):
@@ -175,8 +188,8 @@ class KimiRunTests(unittest.TestCase):
         prompt = self.read_calls()[0]["argv"][self.read_calls()[0]["argv"].index("-p") + 1]
         self.assertEqual(
             prompt.splitlines()[0],
-            "Dependencies: node_modules is symlinked from the main checkout; it is shared and read-only. "
-            "Use it, but do not install, update or delete packages in it.",
+            "Dependencies: node_modules is symlinked from the main checkout and shared with your checkout; "
+            "changes are detected and block landing. Use it, but do not install, update or delete packages in it.",
         )
         self.assertTrue(prompt.endswith("\ntask"))
 
@@ -269,15 +282,85 @@ class KimiRunTests(unittest.TestCase):
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(self.read_calls(), [])
 
-    def test_readonly_profile_uses_tool_and_subagent_allowlists(self):
+    def test_resumed_in_place_write_keeps_slot_and_git_snapshot(self):
+        initial, _ = self.run_kimi("--mode", "write", "--in-place", "--cwd", str(self.repo), "-p", "task")
+        session_id = initial["session_id"]
+        status_path = self.repo / ".git" / "kimi-run-status.json"
+        recorded = json.loads(status_path.read_text())
+        self.assertEqual(recorded["mode"], "write-in-place")
+        self.assertEqual(recorded["repo_root"], str(self.repo))
+        self.assertEqual(recorded["session_id"], session_id)
+        session_dir = self.home / "sessions" / "wd_repo_fake" / session_id
+        session_dir.mkdir(parents=True)
+        (session_dir / "state.json").write_text(json.dumps({"cwd": str(self.repo)}))
+
+        with self.hold_all_slots():
+            resumed, _ = self.run_kimi("--session", session_id, "--timeout", "1", "-p", "continue", expected=1)
+        self.assertEqual(resumed["status"], "timeout")
+        self.assertEqual(len(self.read_calls()), 1)
+
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text("# original hook\n")
+        self.env["FAKE_KIMI_HOOK"] = str(hook)
+        resumed, _ = self.run_kimi("--session", session_id, "-p", "continue")
+        self.assertEqual(resumed["status"], "ok")
+        self.assertIsNotNone(resumed["git_changes"])
+        self.assertIn("pre-commit", str(resumed["git_changes"]))
+
+    def test_project_kimi_config_requires_explicit_trust(self):
+        (self.repo / ".kimi-code").mkdir()
+        nested = self.repo / "nested"
+        nested.mkdir()
+        command = [sys.executable, str(KIMI_RUN), "--json", "--mode", "read",
+                   "--cwd", str(nested), "-p", "review"]
+        refused = subprocess.run(command, cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("refusing project Kimi config", refused.stderr)
+        self.assertIn("--trust-project-config", refused.stderr)
+        self.assertEqual(self.read_calls(), [])
+
+        self.run_kimi("--mode", "read", "--cwd", str(nested), "--trust-project-config", "-p", "review")
+        self.assertEqual(self.read_calls()[0]["trust_workspace"], "1")
+
+    def test_quota_errors_are_detected_from_name_code_message_and_http_429(self):
+        errors = (
+            {"name": "QuotaExhausted", "code": "provider", "message": "stopped"},
+            {"name": "ProviderError", "code": "ERR_QUOTA", "message": "stopped"},
+            {"name": "ProviderError", "code": "provider", "message": "Your quota is exhausted"},
+            {"name": "ProviderError", "code": 429, "message": "HTTP 429: usage limit reached"},
+        )
+        for error in errors:
+            with self.subTest(error=error):
+                self.env["FAKE_KIMI_ERROR"] = json.dumps(error)
+                result, _ = self.run_kimi("--mode", "read", "--cwd", str(self.repo), "-p", "review", expected=1)
+                self.assertEqual(result["status"], "quota_exhausted")
+                self.assertIn("--refresh", result["error"])
+
+        self.env["FAKE_KIMI_ERROR"] = json.dumps(
+            {"name": "ProviderError", "code": 429, "message": "HTTP 429: slow down"}
+        )
+        result, _ = self.run_kimi("--mode", "read", "--cwd", str(self.repo), "-p", "review", expected=1)
+        self.assertEqual(result["status"], "error")
+
+    def test_readonly_profile_has_no_web_or_subagents_and_web_is_opt_in(self):
         profile = (ROOT / "kimi-subagent" / "agents" / "readonly.md").read_text()
         front_matter = profile.split("---", 2)[1]
-        self.assertIn(
-            "tools: [Read, Glob, Grep, ReadMediaFile, TodoList, WebSearch, FetchURL]",
-            front_matter,
-        )
-        self.assertIn("subagents: [explore]", front_matter)
+        self.assertIn("tools: [Read, Glob, Grep, ReadMediaFile, TodoList]", front_matter)
+        self.assertIn("subagents: []", front_matter)
+        self.assertNotIn("WebSearch", front_matter)
+        self.assertNotIn("FetchURL", front_matter)
         self.assertNotIn("disallowedTools", front_matter)
+
+        result, _ = self.run_kimi("--mode", "read", "--cwd", str(self.repo), "-p", "review")
+        argv = self.read_calls()[0]["argv"]
+        self.assertTrue(argv[argv.index("--agent-file") + 1].endswith("agents/readonly.md"))
+        self.assertEqual(self.read_calls()[0]["trust_workspace"], "0")
+
+        result, _ = self.run_kimi("--mode", "read", "--web", "--cwd", str(self.repo), "-p", "research")
+        argv = self.read_calls()[1]["argv"]
+        self.assertTrue(argv[argv.index("--agent-file") + 1].endswith("agents/readonly-web.md"))
+        web_profile = (ROOT / "kimi-subagent" / "agents" / "readonly-web.md").read_text()
+        self.assertIn("WebSearch, FetchURL", web_profile.split("---", 2)[1])
 
     def test_sigterm_kills_kimi_and_records_interrupted(self):
         self.env["FAKE_KIMI_DELAY"] = "30"
@@ -321,6 +404,22 @@ class KimiRunTests(unittest.TestCase):
         ) / "kimi-run-status.json"
         self.assertEqual(json.loads(status_path.read_text())["git_changes"], result["git_changes"])
 
+    def test_worktree_config_and_custom_hooks_path_are_snapshotted(self):
+        hooks = self.base / "custom-hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-commit"
+        hook.write_text("# original hook\n")
+        self.git("config", "core.hooksPath", str(hooks))
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "kimi.test", "original")
+        self.env["FAKE_KIMI_HOOK"] = str(hook)
+        self.env["FAKE_KIMI_GIT_CONFIG_WORKTREE"] = "1"
+        result, _ = self.run_write("-p", "task")
+        self.assertIsNotNone(result["git_changes"])
+        self.assertIn(str(hooks), str(result["git_changes"]))
+        self.assertIn("pre-commit", str(result["git_changes"]))
+        self.assertIn("kimi.test=changed", str(result["git_changes"]))
+
     def test_shared_dependency_change_is_flagged(self):
         self.add_ignored_node_modules()
         marker = self.repo / "node_modules" / ".package-lock.json"
@@ -332,6 +431,30 @@ class KimiRunTests(unittest.TestCase):
             self.git("rev-parse", "--absolute-git-dir", cwd=result["worktree"]).stdout.strip()
         ) / "kimi-run-status.json"
         self.assertEqual(json.loads(status_path.read_text())["deps_changed"], result["deps_changed"])
+
+    def test_deep_dependency_change_is_fingerprinted(self):
+        self.add_ignored_node_modules()
+        nested = self.repo / "node_modules" / "example" / "dist" / "deep"
+        nested.mkdir(parents=True)
+        marker = nested / "generated.js"
+        marker.write_text("original\n")
+        self.env["FAKE_KIMI_DEP_FILE"] = str(marker)
+        result, completed = self.run_write("-p", "task")
+        self.assertIn("node_modules", result["deps_changed"])
+        before = result["deps_changed"]["node_modules"]["before"]["deps_fingerprint"]
+        after = result["deps_changed"]["node_modules"]["after"]["deps_fingerprint"]
+        self.assertNotEqual(before, after)
+        self.assertNotIn("warning: fingerprinting", completed.stderr)
+
+    def test_dependency_fingerprint_is_bounded_and_partial_blocks_landing(self):
+        namespace = runpy.run_path(str(KIMI_RUN))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            partial = namespace["dependency_fingerprint"](self.repo / "node_modules", time_limit=0)
+        self.assertEqual(partial, {"deps_fingerprint": "partial"})
+        self.assertIn("exceeded 0s", stderr.getvalue())
+        changed = namespace["dependency_change"]({"node_modules": partial}, {"node_modules": partial})
+        self.assertIn("node_modules", changed)
 
     def test_commit_inside_worktree_is_in_change_report(self):
         self.env["FAKE_KIMI_COMMIT"] = "committed.txt"

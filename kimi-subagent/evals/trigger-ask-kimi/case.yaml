@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: trigger-ask-kimi
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude uses kimi-subagent and attempts to delegate the requested review to Kimi.

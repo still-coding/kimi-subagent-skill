@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -52,10 +53,20 @@ iteration = sum(
     for item in previous_runs
 )
 if baseline:
-    usage = {"input_tokens": 200 + 20 * iteration, "output_tokens": 20}
+    usage = {
+        "input_tokens": 200 + 20 * iteration,
+        "cache_read_input_tokens": 400 + 40 * iteration,
+        "cache_creation_input_tokens": 40,
+        "output_tokens": 20,
+    }
     cost = 0.03 + 0.01 * iteration
 else:
-    usage = {"input_tokens": 100 + 10 * iteration, "output_tokens": 10}
+    usage = {
+        "input_tokens": 100 + 10 * iteration,
+        "cache_read_input_tokens": 1000 + 100 * iteration,
+        "cache_creation_input_tokens": 30,
+        "output_tokens": 10,
+    }
     cost = 0.01 + 0.01 * iteration
 print(json.dumps({"type": "result", "usage": usage, "total_cost_usd": cost}))
 """
@@ -85,6 +96,117 @@ class FrontMatterTests(unittest.TestCase):
         )
         self.assertEqual(prompt, "Add the feature.\n\n\n\nInput files: ledger/")
         self.assertEqual(hook, "Offer Kimi and wait for agreement.")
+
+
+class UsageHookTests(unittest.TestCase):
+    def make_case(self, mode):
+        case = run_live.load_case(
+            ROOT / "kimi-subagent" / "evals-live" / "followup-same-session"
+        )
+        return replace(case, usage_hook=mode)
+
+    def test_low_mode_installs_real_hook_and_fresh_low_usage_cache(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            work_dir = Path(tempdir)
+            env = {}
+            with mock.patch.object(run_live.time, "time", return_value=1000.0):
+                settings_path, cache_path = run_live.configure_usage_hook(
+                    self.make_case("low"), work_dir, env
+                )
+            settings = json.loads(settings_path.read_text())
+            cache = json.loads(cache_path.read_text())
+            command = run_live.shlex.join(["python3", str(run_live.USAGE_HOOK_SCRIPT)])
+            self.assertEqual(
+                settings,
+                {
+                    "hooks": {
+                        "UserPromptSubmit": [
+                            {
+                                "hooks": [
+                                    {"type": "command", "command": command, "timeout": 5}
+                                ]
+                            }
+                        ]
+                    }
+                },
+            )
+            self.assertEqual(env["KIMI_USAGE_HOOK"], "on")
+            self.assertEqual(env["XDG_CACHE_HOME"], str(work_dir / ".claude" / "cache"))
+            self.assertEqual(cache["updated_at"], 1000.0)
+            self.assertEqual(cache["five_hour"], {"used_percentage": 10, "resets_at": 5320.0})
+            self.assertEqual(cache["seven_day"], {"used_percentage": 20, "resets_at": 87400.0})
+
+            now = run_live.time.time()
+            cache["updated_at"] = now
+            cache["five_hour"]["resets_at"] += now - 1000.0
+            cache["seven_day"]["resets_at"] += now - 1000.0
+            cache_path.write_text(json.dumps(cache))
+            completed = subprocess.run(
+                [sys.executable, str(run_live.USAGE_HOOK_SCRIPT)],
+                input="{}", env=env, capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        output = json.loads(completed.stdout)
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("offer in one line", context)
+        self.assertNotIn("usage is high", context)
+
+    def test_high_mode_uses_84_percent_five_hour_usage(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            work_dir = Path(tempdir)
+            env = {}
+            with mock.patch.object(run_live.time, "time", return_value=1000.0):
+                settings_path, cache_path = run_live.configure_usage_hook(
+                    self.make_case("high"), work_dir, env
+                )
+            self.assertTrue(settings_path.is_file())
+            cache = json.loads(cache_path.read_text())
+            self.assertEqual(cache["five_hour"]["used_percentage"], 84)
+            self.assertEqual(cache["five_hour"]["resets_at"], 5320.0)
+
+            now = run_live.time.time()
+            cache["updated_at"] = now
+            cache["five_hour"]["resets_at"] += now - 1000.0
+            cache["seven_day"]["resets_at"] += now - 1000.0
+            cache_path.write_text(json.dumps(cache))
+            completed = subprocess.run(
+                [sys.executable, str(run_live.USAGE_HOOK_SCRIPT)],
+                input="{}", env=env, capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        output = json.loads(completed.stdout)
+        context = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("5-hour limit 84% used", context)
+        self.assertIn("resets in 1h", context)
+
+    def test_off_mode_installs_no_hook_or_cache(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            work_dir = Path(tempdir)
+            env = {}
+            settings_path, cache_path = run_live.configure_usage_hook(
+                self.make_case("off"), work_dir, env
+            )
+            self.assertFalse(settings_path.exists())
+            self.assertFalse(cache_path.exists())
+            self.assertEqual(env["KIMI_USAGE_HOOK"], "off")
+            self.assertEqual(env["XDG_CACHE_HOME"], str(work_dir / ".claude" / "cache"))
+
+    def test_usage_hook_defaults_to_off_and_rejects_unknown_modes(self):
+        case_path = ROOT / "kimi-subagent" / "evals-live" / "followup-same-session"
+        self.assertEqual(run_live.load_case(case_path).usage_hook, "off")
+        prompt_path = case_path / "prompt.md"
+        original = prompt_path.read_text()
+        with tempfile.TemporaryDirectory() as tempdir:
+            copied = Path(tempdir) / "case"
+            copied.mkdir()
+            (copied / "case.yaml").write_text((case_path / "case.yaml").read_text())
+            (copied / "place-files.sh").write_text((case_path / "place-files.sh").read_text())
+            (copied / "graders").mkdir()
+            grader = next((case_path / "graders").glob("*.md"))
+            (copied / "graders" / grader.name).write_text(grader.read_text())
+            (copied / "prompt.md").write_text(original.replace("---\n", "---\nusage_hook: sometimes\n", 1))
+            with self.assertRaisesRegex(ValueError, "usage_hook must be low, high, or off"):
+                run_live.load_case(copied)
 
 
 class TranscriptTests(unittest.TestCase):
@@ -267,11 +389,59 @@ class BaselineTests(unittest.TestCase):
             self.assertTrue(all(grader["pass"] is None for grader in skipped))
 
             summary = stdout.getvalue()
-            self.assertIn("Claude usage by arm (mean over runs):", summary)
-            self.assertIn("115.0", summary)
-            self.assertIn("230.0", summary)
+            self.assertIn("Claude cost and usage by arm (mean over runs):", summary)
+            self.assertIn("1155.0", summary)
+            self.assertIn("630.0", summary)
             self.assertIn("0.015000", summary)
             self.assertIn("0.035000", summary)
+            self.assertIn("Billable-equivalent tokens = fresh input + cache reads", summary)
+            comparison_header = next(
+                line for line in summary.splitlines() if "delegated cost USD (mean)" in line
+            )
+            self.assertLess(
+                comparison_header.index("delegated cost USD (mean)"),
+                comparison_header.index("delegated tokens (mean)"),
+            )
+
+
+class TokenUsageTests(unittest.TestCase):
+    def test_total_is_fresh_input_plus_cache_reads_only(self):
+        usage = {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 30,
+            "output_tokens": 10,
+        }
+        self.assertEqual(run_live.token_total(usage), 1100)
+        self.assertEqual(run_live.usage_tokens(usage, "cache_creation_input_tokens"), 30)
+        self.assertEqual(run_live.usage_tokens(usage, "output_tokens"), 10)
+
+    def test_summary_reports_each_token_category(self):
+        result = {
+            "case": "cached",
+            "run": 1,
+            "arm": "delegated",
+            "graders": [{"id": "01-pass", "pass": True}],
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 1000,
+                "cache_creation_input_tokens": 30,
+                "output_tokens": 10,
+            },
+            "total_cost_usd": 0.01,
+        }
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            run_live.print_summary([result], dry_run=False)
+        summary = stdout.getvalue()
+        header = next(line for line in summary.splitlines() if "fresh input" in line)
+        self.assertIn("cache read", header)
+        self.assertIn("cache write", header)
+        self.assertIn("output", header)
+        data_row = next(line for line in summary.splitlines() if line.startswith("cached"))
+        columns = [column.strip() for column in data_row.split("|")]
+        self.assertEqual(columns[-6:], ["100", "1000", "30", "10", "1100", "0.010000"])
+        self.assertIn("Billable-equivalent tokens = fresh input + cache reads", summary)
 
 
 class DefaultEvalCaseTests(unittest.TestCase):
@@ -289,6 +459,23 @@ class DefaultEvalCaseTests(unittest.TestCase):
         self.assertIn("User: No, do it yourself.", declined.prompt)
         self.assertIn("implement the recurring-transactions feature now", declined.prompt)
         self.assertEqual(len(declined.graders), 2)
+
+    def test_trigger_cases_parse_with_tiny_trace_graders(self):
+        cases = {
+            name: run_live.load_case(ROOT / "kimi-subagent" / "evals" / name)
+            for name in (
+                "trigger-ask-kimi",
+                "no-trigger-other-model",
+                "no-trigger-claude-subagent",
+            )
+        }
+        self.assertEqual(cases["trigger-ask-kimi"].prompt.splitlines()[0], "ask kimi to review utils.py for bugs")
+        self.assertIn("kimi_run.py", cases["trigger-ask-kimi"].graders[0].read_text())
+        self.assertEqual(cases["no-trigger-other-model"].prompt.splitlines()[0], "get a second opinion from Codex on utils.py")
+        self.assertIn("Codex is unavailable", cases["no-trigger-other-model"].graders[0].read_text())
+        self.assertEqual(cases["no-trigger-claude-subagent"].prompt.splitlines()[0], "use a subagent to search the repo for TODOs")
+        self.assertIn("ordinary Claude subagent", cases["no-trigger-claude-subagent"].graders[0].read_text())
+        self.assertTrue(all(len(case.graders) == 1 for case in cases.values()))
 
 
 if __name__ == "__main__":

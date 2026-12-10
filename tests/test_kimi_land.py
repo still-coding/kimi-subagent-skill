@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,36 @@ class KimiLandTests(unittest.TestCase):
                 self.assertIn("refusing", completed.stderr)
                 self.assertFalse((self.repo / "change.txt").exists())
 
+    def test_live_running_pid_or_pgid_requires_force_running(self):
+        (self.worktree / "change.txt").write_text("change\n")
+        for status in (
+            {"status": "running", "pid": os.getpid(), "pgid": 999999},
+            {"status": "running", "pid": 999999, "pgid": os.getpgrp()},
+        ):
+            with self.subTest(status=status):
+                self.write_status(**status)
+                for option in ((), ("--force",), ("--discard",)):
+                    with self.subTest(options=option):
+                        completed = self.run_land(*option)
+                        self.assertEqual(completed.returncode, 1)
+                        self.assertIn("pid/pgid is still alive", completed.stderr)
+                forced = self.run_land("--force-running", "--keep")
+                self.assertEqual(forced.returncode, 0, forced.stderr)
+                self.assertEqual((self.repo / "change.txt").read_text(), "change\n")
+                (self.repo / "change.txt").unlink()
+
+    def test_dead_running_status_is_unfinished_and_force_still_applies(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        self.write_status(status="running", pid=child.pid, pgid=child.pid)
+        (self.worktree / "change.txt").write_text("change\n")
+        refused = self.run_land("--force-running")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("unfinished", refused.stderr)
+        forced = self.run_land("--force", "--keep")
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertEqual((self.repo / "change.txt").read_text(), "change\n")
+
     def test_git_and_dependency_changes_are_printed_and_require_force(self):
         (self.worktree / "change.txt").write_text("change\n")
         self.write_status(
@@ -81,6 +112,44 @@ class KimiLandTests(unittest.TestCase):
         forced = self.run_land("--force", "--keep")
         self.assertEqual(forced.returncode, 0, f"stdout:\n{forced.stdout}\nstderr:\n{forced.stderr}")
         self.assertEqual((self.repo / "change.txt").read_text(), "change\n")
+
+    def test_auto_execution_paths_are_packaging_attention_items(self):
+        namespace = runpy.run_path(str(KIMI_LAND))
+        paths = (
+            ".claude/settings.json", ".kimi-code/mcp.json", ".husky/pre-commit", ".envrc",
+            ".vscode/tasks.json", ".idea/workspace.xml", ".gitattributes", ".gitmodules",
+            ".pre-commit-config.yaml", "Makefile", ".github/workflows/test.yml",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(namespace["is_packaging"](path))
+
+    def test_separate_git_dir_uses_recorded_repo_root(self):
+        repo = self.base / "separate-repo"
+        git_dir = self.base / "separate-git-dir"
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", str(git_dir), str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "tests@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tests"], check=True)
+        (repo / "README.md").write_text("separate git dir\n")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial"], check=True)
+        base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        worktree = self.base / "separate-worktree"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", "-q", str(worktree), "HEAD"],
+                       check=True)
+        private_git = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--absolute-git-dir"],
+                                     check=True, capture_output=True, text=True).stdout.strip()
+        (Path(private_git) / "kimi-run-status.json").write_text(json.dumps(
+            {"status": "ok", "base_sha": base_sha, "repo_root": str(repo)}
+        ))
+        (worktree / "change.txt").write_text("change\n")
+
+        completed = subprocess.run([sys.executable, str(KIMI_LAND), str(worktree), "--keep"],
+                                   env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}")
+        self.assertEqual((repo / "change.txt").read_text(), "change\n")
+        self.assertIn(f"applied to {repo}", completed.stdout)
 
     def test_commit_inside_worktree_is_in_landed_patch(self):
         (self.worktree / "committed.txt").write_text("committed change\n")

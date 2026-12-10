@@ -29,6 +29,38 @@ MARK_HOOK = "usage_hook.py"
 MARK_UPDATE = "self_update.py"
 
 
+class SettingsError(ValueError):
+    pass
+
+
+def event_groups(data: dict, event: str, create: bool):
+    if "hooks" not in data:
+        if not create:
+            return {}, []
+        data["hooks"] = {}
+    hooks = data["hooks"]
+    if not isinstance(hooks, dict):
+        raise SettingsError("'hooks' must be a JSON object")
+    if event not in hooks:
+        if not create:
+            return hooks, []
+        hooks[event] = []
+    groups = hooks[event]
+    if not isinstance(groups, list):
+        raise SettingsError(f"'hooks.{event}' must be a JSON array")
+    return hooks, groups
+
+
+def installed_hook(hook, marker: str) -> bool:
+    if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
+        return False
+    try:
+        parts = shlex.split(hook["command"])
+    except ValueError:
+        return False
+    return len(parts) == 2 and parts[0] == "python3" and Path(parts[1]).name == marker
+
+
 def load(p: Path) -> dict:
     if not p.exists():
         return {}
@@ -37,6 +69,8 @@ def load(p: Path) -> dict:
 
 
 def write(p: Path, data: dict) -> bool:
+    if p.is_symlink():
+        p = p.resolve()
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     if p.exists():
         if json.loads(p.read_text() or "{}") == data:
@@ -94,7 +128,7 @@ def install(settings: Path, scripts: Path) -> None:
         new_sl["padding"] = sl["padding"]
     data["statusLine"] = new_sl
 
-    groups = data.setdefault("hooks", {}).setdefault("UserPromptSubmit", [])
+    _, groups = event_groups(data, "UserPromptSubmit", create=True)
     present = any(MARK_HOOK in h.get("command", "") for g in groups for h in g.get("hooks", []))
     if not present:
         groups.append({"hooks": [{"type": "command", "command": hook_cmd, "timeout": 5}]})
@@ -118,11 +152,10 @@ def uninstall(settings: Path) -> None:
         else:
             del data["statusLine"]
         changed = True
-    hooks = data.get("hooks", {})
-    groups = hooks.get("UserPromptSubmit", [])
+    hooks, groups = event_groups(data, "UserPromptSubmit", create=False)
     kept = []
     for g in groups:
-        hs = [h for h in g.get("hooks", []) if MARK_HOOK not in h.get("command", "")]
+        hs = [h for h in g.get("hooks", []) if not installed_hook(h, MARK_HOOK)]
         if hs:
             kept.append({**g, "hooks": hs})
     if kept != groups:
@@ -143,7 +176,7 @@ def uninstall(settings: Path) -> None:
 def install_update(settings: Path, scripts: Path) -> None:
     data = load(settings)
     hook_cmd = f"python3 {shlex.quote(str(scripts / MARK_UPDATE))}"
-    groups = data.setdefault("hooks", {}).setdefault("SessionStart", [])
+    _, groups = event_groups(data, "SessionStart", create=True)
     present = any(
         MARK_UPDATE in hook.get("command", "")
         for group in groups
@@ -158,14 +191,13 @@ def install_update(settings: Path, scripts: Path) -> None:
 
 def uninstall_update(settings: Path) -> None:
     data = load(settings)
-    hooks = data.get("hooks", {})
-    groups = hooks.get("SessionStart", [])
+    hooks, groups = event_groups(data, "SessionStart", create=False)
     kept = []
     for group in groups:
         commands = [
             hook
             for hook in group.get("hooks", [])
-            if MARK_UPDATE not in hook.get("command", "")
+            if not installed_hook(hook, MARK_UPDATE)
         ]
         if commands:
             kept.append({**group, "hooks": commands})
@@ -201,6 +233,8 @@ def main() -> int:
             uninstall_update(settings)
     except json.JSONDecodeError as e:
         sys.exit(f"setup_usage_hook: {settings} is not valid JSON ({e}); fix it first")
+    except SettingsError as e:
+        sys.exit(f"setup_usage_hook: {settings}: {e}; settings unchanged")
     return 0
 
 

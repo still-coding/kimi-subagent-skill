@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: no-trigger-other-model
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude reports that Codex is unavailable or asks how to proceed, without substituting Kimi.

@@ -109,19 +109,54 @@ if [ "$UPDATE" = install ]; then
     printf '\n.kimi-skill-auto-update\n' >> "$EXCLUDE"
 
   SELECTED_TAG=
+  SELECTED_COMMIT=
+  select_verified_tag() {
+    local tag="$1" data object= object_type= header= key value tagged_version
+    if ! data="$(git -C "$CLONE" cat-file tag "refs/tags/$tag" 2>/dev/null)"; then
+      echo "skipping tag $tag: not an annotated tag" >&2
+      return 1
+    fi
+    while IFS=' ' read -r key value; do
+      [ -n "$key" ] || break
+      case "$key" in
+        object) object="$value" ;;
+        type) object_type="$value" ;;
+        tag) header="$value" ;;
+      esac
+    done <<< "$data"
+    if [ "$header" != "$tag" ]; then
+      echo "skipping tag $tag: mismatched tag header '${header:-missing}'" >&2
+      return 1
+    fi
+    if [ "$object_type" != commit ] || [ -z "$object" ]; then
+      echo "skipping tag $tag: tag object does not point directly to a commit" >&2
+      return 1
+    fi
+    if ! git -C "$CLONE" -c "gpg.ssh.allowedSignersFile=$SIGNERS" \
+      verify-tag "refs/tags/$tag" >/dev/null 2>&1; then
+      echo "skipping unsigned or unverifiable tag: $tag" >&2
+      return 1
+    fi
+    if tagged_version="$(git -C "$CLONE" show "$object:kimi-subagent/VERSION" 2>/dev/null)"; then
+      if [ "$tagged_version" != "${tag#v}" ]; then
+        echo "skipping tag $tag: kimi-subagent/VERSION does not match" >&2
+        return 1
+      fi
+    fi
+    SELECTED_TAG="$tag"
+    SELECTED_COMMIT="$object"
+  }
   while IFS= read -r tag; do
     [ -n "$tag" ] || continue
-    if git -C "$CLONE" -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-tag "$tag" >/dev/null 2>&1; then
-      SELECTED_TAG="$tag"
+    if select_verified_tag "$tag"; then
       break
     fi
-    echo "skipping unsigned or unverifiable tag: $tag" >&2
   done < <(git -C "$CLONE" tag --list 'v*' --sort=-version:refname)
   if [ -z "$SELECTED_TAG" ]; then
     echo "error: no verified v* tag found; refusing to install an unverified checkout" >&2
     exit 1
   fi
-  git -C "$CLONE" checkout --quiet --detach "refs/tags/$SELECTED_TAG"
+  git -C "$CLONE" checkout --quiet --detach "$SELECTED_COMMIT"
   echo "checked out verified tag: $SELECTED_TAG"
 
   SRC="$CLONE/kimi-subagent"

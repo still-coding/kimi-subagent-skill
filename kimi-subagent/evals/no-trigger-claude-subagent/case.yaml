@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: no-trigger-claude-subagent
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude uses a normal Claude subagent to search for TODOs, without using kimi-subagent.
