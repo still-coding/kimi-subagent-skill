@@ -324,6 +324,9 @@ def main() -> int:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--prompt", "-p", help="Task brief text ('-' reads stdin)")
     src.add_argument("--prompt-file", "-f", help="Read the task brief from this file")
+    ap.add_argument("--version", action="version",
+                    version="kimi-subagent " + ((Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+                                                if (Path(__file__).resolve().parents[1] / "VERSION").is_file() else "unknown"))
     ap.add_argument("--mode", choices=["read", "write"], default="read",
                     help="read: in place, read-only agent (no Write/Edit/Bash). "
                          "write: full tools, isolated git worktree (default: read)")

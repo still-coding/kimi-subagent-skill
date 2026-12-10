@@ -87,4 +87,6 @@ Access depends on the user's plan. The `*-highspeed` models are often refused (`
 4. When the user wants the change applied, and only after any review they asked for, run `python3 "$S/kimi_land.py" <worktree>`. It diffs against the run's `base_sha` (so commits inside the worktree are included), applies the change uncommitted, leaves out junk such as `__pycache__`, lists any packaging or config changes first, and removes the worktree. It refuses a missing, running, interrupted or otherwise unfinished status unless you pass `--force`, and also refuses detected Git metadata/hook or shared dependency changes without `--force`; review those changes and tell the user what's missing. It refuses to overwrite uncommitted tracked changes to touched files in the main checkout. `--check` tests whether the patch applies cleanly, `--3way` enables Git's three-way fallback after HEAD moves, and `--discard` drops the worktree without applying it.
 5. Report what Kimi did, what you verified, and the session id (`kimi -r <id>` opens it).
 
+If the user asks which version of this skill is installed, run `python3 $S/skill_version.py`.
+
 Read `references/workflow.md` for merging a worktree, parallel runs and troubleshooting, and `references/kimi-cli.md` for raw CLI flags, the stream-json format, config and sessions.

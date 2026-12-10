@@ -20,6 +20,7 @@ You don't have to name Kimi, but for unprompted offers you need the optional [us
 | `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree as uncommitted changes, including commits made inside it (diffs against `base_sha`); leaves out junk and dependency links, checks run, git and dependency safety, and removes the worktree (`--check`, `--keep`, `--3way`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
 | `kimi-subagent/scripts/kimi_quota.py` | Checks Kimi's own 5-hour, weekly and monthly limits and their reset times (same endpoint as Kimi's `/usage`; experimental, so failures read as "unknown" and never block). Claude runs it before large delegations |
+| `kimi-subagent/scripts/skill_version.py` | Prints the installed skill version (`kimi-subagent/VERSION`), how far the checkout is from its release tag, the install type and, with `--json`, the last auto-update result. `kimi_run.py --version` prints the version alone |
 | `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) and hook registration |
 | `kimi-subagent/scripts/self_update.py` | Throttled, non-blocking updates between verified signed release tags for auto-update installs |
 | `kimi-subagent/agents/readonly.md` | Kimi agent profile without Write, Edit or Bash, used for read-only reviews |
@@ -91,6 +92,24 @@ Auto-update clones into `${XDG_DATA_HOME:-~/.local/share}/kimi-subagent-skill`, 
 At session start, the hook exits immediately when disabled, when no auto-update marker is present, or when the last check was under **6 hours** ago. Otherwise it starts a detached update: it fetches tags and selects the newest verified `v*` tag newer than the current one. Only a clean clone is checked out, at the verified tag's commit; dirty checkouts are left alone. Updates take effect at the next session start. Development checkouts have no marker and are never fetched.
 
 Each update attempt logs to `~/.cache/kimi-subagent/update.log`, including the old and new tag range or any skipped tag. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out.
+
+## Versions and releases
+
+```bash
+python3 ~/.claude/skills/kimi-subagent/scripts/skill_version.py         # kimi-subagent 1.0.1 (auto-update) <path>
+python3 ~/.claude/skills/kimi-subagent/scripts/skill_version.py --json  # plus git state and the last update
+```
+
+The version lives in `kimi-subagent/VERSION` and follows [Semantic Versioning](https://semver.org/). Changes are listed in [CHANGELOG.md](CHANGELOG.md). In a git checkout, the one-line output also shows `git describe` when it differs from the release, e.g. `v1.0.1-3-gabc1234-dirty` for three commits past the release plus local edits.
+
+To release, add your changes under `## Unreleased` in the changelog, commit, then run:
+
+```bash
+./release.sh 1.0.2          # bumps VERSION, dates the changelog, runs tests, commits and creates signed tag v1.0.2
+./release.sh 1.0.2 --push   # also pushes main and the tag
+```
+
+It refuses to run on a dirty tree, outside `main`, with an empty `Unreleased` section, or for a version that isn't newer than the latest tag. The tag must verify against `ALLOWED_SIGNERS`. A test checks that any release tag at HEAD matches `VERSION`.
 
 ## Usage-aware delegation
 
