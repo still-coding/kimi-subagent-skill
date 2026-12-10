@@ -97,6 +97,7 @@ if [ "$UPDATE" = install ]; then
       exit 1
     fi
     echo "auto-update clone already exists: $CLONE"
+    git -C "$CLONE" fetch --quiet --tags origin
   else
     mkdir -p "$(dirname "$CLONE")"
     git clone --no-checkout "$UPDATE_URL" "$CLONE"

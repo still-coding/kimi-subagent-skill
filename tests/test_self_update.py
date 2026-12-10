@@ -246,7 +246,17 @@ class SelfUpdateTests(unittest.TestCase):
 
     def test_install_without_trusted_signer_fails_clearly(self):
         env = self.install_env("no-signer")
-        completed = self.run_install(["--auto-update", str(self.upstream)], env)
+        # Run the installer from a checkout whose ALLOWED_SIGNERS is still the comment-only
+        # template, independent of the real repo's (now filled) file.
+        checkout = self.base / "template-checkout"
+        checkout.mkdir()
+        shutil.copy2(ROOT / "install.sh", checkout / "install.sh")
+        (checkout / "kimi-subagent").symlink_to(ROOT / "kimi-subagent", target_is_directory=True)
+        (checkout / "ALLOWED_SIGNERS").write_text("# template: no signer yet\n")
+        completed = subprocess.run(
+            [str(checkout / "install.sh"), "--auto-update", str(self.upstream)],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("no trusted signer: pass --signer or fill ALLOWED_SIGNERS", completed.stderr)
         self.assertFalse((Path(env["XDG_DATA_HOME"]) / "kimi-subagent-skill").exists())
