@@ -1,6 +1,8 @@
 import fcntl
 import json
 import os
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,19 +18,40 @@ KIMI_LAND = ROOT / "kimi-subagent" / "scripts" / "kimi_land.py"
 FAKE_KIMI = """#!/usr/bin/env python3
 import json
 import os
+import subprocess
 import time
+from pathlib import Path
 
-record = {"cwd": os.getcwd(), "argv": os.sys.argv[1:]}
+record = {"cwd": os.getcwd(), "argv": os.sys.argv[1:], "pid": os.getpid()}
 calls = os.environ.get("FAKE_KIMI_CALLS")
 if calls:
     with open(calls, "a") as stream:
         stream.write(json.dumps(record) + "\\n")
 time.sleep(float(os.environ.get("FAKE_KIMI_DELAY", "0")))
+hook = os.environ.get("FAKE_KIMI_HOOK")
+if hook:
+    with open(hook, "a") as stream:
+        stream.write("# changed by fake kimi\\n")
+dep_file = os.environ.get("FAKE_KIMI_DEP_FILE")
+if dep_file:
+    with open(dep_file, "a") as stream:
+        stream.write("changed by fake kimi\\n")
+commit_file = os.environ.get("FAKE_KIMI_COMMIT")
+if commit_file:
+    Path(commit_file).write_text("committed by fake kimi\\n")
+    subprocess.run(["git", "add", commit_file], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "fake kimi commit"], check=True)
+if os.environ.get("FAKE_KIMI_AMBIGUOUS"):
+    for name in ("session_one", "session_two"):
+        session = Path(os.environ["KIMI_CODE_HOME"]) / "sessions" / "wd_fake" / name
+        session.mkdir(parents=True)
+        (session / "state.json").write_text(json.dumps({"cwd": os.getcwd(), "createdAt": time.time() * 1000}))
 print(json.dumps({"role": "assistant", "content": "fake final"}), flush=True)
-print(json.dumps({
-    "type": "session.resume_hint",
-    "session_id": "session_" + str(os.getpid()),
-}), flush=True)
+if not os.environ.get("FAKE_KIMI_NO_HINT"):
+    print(json.dumps({
+        "type": "session.resume_hint",
+        "session_id": "session_" + str(os.getpid()),
+    }), flush=True)
 """
 
 
@@ -152,7 +175,7 @@ class KimiRunTests(unittest.TestCase):
         prompt = self.read_calls()[0]["argv"][self.read_calls()[0]["argv"].index("-p") + 1]
         self.assertEqual(
             prompt.splitlines()[0],
-            "Dependencies: node_modules is symlinked from the main checkout and shared with it. "
+            "Dependencies: node_modules is symlinked from the main checkout; it is shared and read-only. "
             "Use it, but do not install, update or delete packages in it.",
         )
         self.assertTrue(prompt.endswith("\ntask"))
@@ -245,6 +268,103 @@ class KimiRunTests(unittest.TestCase):
             )
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(self.read_calls(), [])
+
+    def test_readonly_profile_uses_tool_and_subagent_allowlists(self):
+        profile = (ROOT / "kimi-subagent" / "agents" / "readonly.md").read_text()
+        front_matter = profile.split("---", 2)[1]
+        self.assertIn(
+            "tools: [Read, Glob, Grep, ReadMediaFile, TodoList, WebSearch, FetchURL]",
+            front_matter,
+        )
+        self.assertIn("subagents: [explore]", front_matter)
+        self.assertNotIn("disallowedTools", front_matter)
+
+    def test_sigterm_kills_kimi_and_records_interrupted(self):
+        self.env["FAKE_KIMI_DELAY"] = "30"
+        process = self.start_write("-p", "long task")
+        self.addCleanup(self.stop_process, process)
+        self.wait_for_calls(1)
+        fake_pid = self.read_calls()[0]["pid"]
+        worktree = next((self.home / "worktrees").glob("wd_repo_*/*"))
+        status_path = Path(
+            self.git("rev-parse", "--absolute-git-dir", cwd=worktree).stdout.strip()
+        ) / "kimi-run-status.json"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            running = json.loads(status_path.read_text())
+            if running.get("pid") == fake_pid:
+                break
+            time.sleep(0.05)
+        self.assertEqual(running["status"], "running")
+        self.assertEqual(running["pid"], fake_pid)
+        self.assertEqual(running["pgid"], fake_pid)
+
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 1, f"stdout:\n{stdout}\nstderr:\n{stderr}")
+        result = json.loads(stdout)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertIn("SIGTERM", result["error"])
+        self.assertEqual(json.loads(status_path.read_text())["status"], "interrupted")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(fake_pid, 0)
+
+    def test_hook_change_is_flagged_in_summary_and_status(self):
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text("# original hook\n")
+        self.env["FAKE_KIMI_HOOK"] = str(hook)
+        result, _ = self.run_write("-p", "task")
+        self.assertIsNotNone(result["git_changes"])
+        self.assertIn("pre-commit", str(result["git_changes"]))
+        status_path = Path(
+            self.git("rev-parse", "--absolute-git-dir", cwd=result["worktree"]).stdout.strip()
+        ) / "kimi-run-status.json"
+        self.assertEqual(json.loads(status_path.read_text())["git_changes"], result["git_changes"])
+
+    def test_shared_dependency_change_is_flagged(self):
+        self.add_ignored_node_modules()
+        marker = self.repo / "node_modules" / ".package-lock.json"
+        marker.write_text("{}\n")
+        self.env["FAKE_KIMI_DEP_FILE"] = str(marker)
+        result, _ = self.run_write("-p", "task")
+        self.assertIn("node_modules", result["deps_changed"])
+        status_path = Path(
+            self.git("rev-parse", "--absolute-git-dir", cwd=result["worktree"]).stdout.strip()
+        ) / "kimi-run-status.json"
+        self.assertEqual(json.loads(status_path.read_text())["deps_changed"], result["deps_changed"])
+
+    def test_commit_inside_worktree_is_in_change_report(self):
+        self.env["FAKE_KIMI_COMMIT"] = "committed.txt"
+        result, _ = self.run_write("-p", "task")
+        worktree = Path(result["worktree"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=worktree).stdout.strip(), result["base_sha"])
+        self.assertIn("committed.txt", result["changes"]["diffstat"])
+
+    def test_ambiguous_new_sessions_are_an_error(self):
+        self.env["FAKE_KIMI_NO_HINT"] = "1"
+        self.env["FAKE_KIMI_AMBIGUOUS"] = "1"
+        result, _ = self.run_write("-p", "task", expected=1)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("ambiguous new Kimi sessions", result["error"])
+        self.assertIn("session_one", result["error"])
+        self.assertIn("session_two", result["error"])
+
+    def test_dirty_tree_note_includes_untracked_files(self):
+        (self.repo / "untracked.txt").write_text("not in the worktree\n")
+        result, _ = self.run_write("-p", "task")
+        self.assertTrue(any("uncommitted or untracked" in note for note in result["notes"]))
+
+    def test_default_logs_and_locks_are_private_xdg_cache_dirs(self):
+        self.env.pop("KIMI_RUN_LOG_DIR")
+        cache = self.base / "cache"
+        self.env["HOME"] = str(self.base / "home")
+        self.env["XDG_CACHE_HOME"] = str(cache)
+        result, _ = self.run_write("-p", "task")
+        runs = cache / "kimi-subagent" / "runs"
+        self.assertTrue(Path(result["log_dir"]).is_relative_to(runs))
+        self.assertEqual(stat.S_IMODE(runs.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(Path(result["log_dir"]).stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((runs / "write-locks").stat().st_mode), 0o700)
 
     @staticmethod
     def stop_process(process):

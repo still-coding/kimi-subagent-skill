@@ -2,8 +2,8 @@
 
 ## Bringing in a worktree's changes
 A Kimi worktree lives at `~/.kimi-code/worktrees/wd_<repo>_<hash>/<name>`, as a detached HEAD in the same repository.
-- Use `scripts/kimi_land.py <worktree>` for the normal case. It applies the change uncommitted to the main checkout, leaves out caches and `node_modules`/`.venv`/`venv` dependency links, removes the worktree, and prints the status and diff stat. It also takes `--check`, `--keep` and `--discard`.
-- If the patch no longer applies, the main checkout changed after the worktree was created. Resume the Kimi session and ask it to rebase onto the current state of the repo, or resolve the conflict yourself.
+- Use `scripts/kimi_land.py <worktree>` for the normal case. It diffs against the run's `base_sha`, so commits inside the worktree are included, applies the change uncommitted to the main checkout, leaves out caches and `node_modules`/`.venv`/`venv` dependency links, removes the worktree, and prints the status and diff stat. It also takes `--check`, `--keep`, `--3way` and `--discard`. A missing or unfinished run status and detected git or dependency changes require `--force` after review; uncommitted tracked changes to touched files in the main checkout always block landing.
+- If HEAD moved after the worktree was created and the patch no longer applies, review it and re-run with `--3way`, or resume the Kimi session and ask it to update the worktree onto the current state of the repo.
 - To land it as a commit instead, ask Kimi to commit in the worktree (with `--session`), then run `git -C <repo> cherry-pick <sha>` followed by `kimi_land.py <worktree> --discard`.
 - If the user asked to review first, wait for their go-ahead before landing anything.
 

@@ -7,11 +7,14 @@ The endpoint is experimental, so every failure is reported as status "unknown" a
 
   kimi_quota.py                  print JSON: status, per-window used_percent, resets_at, resets_in
   kimi_quota.py --max-5h 90      also exit 3 when the 5-hour window is at least 90% used
-  kimi_quota.py --max-7d 95      same for the weekly window
+  kimi_quota.py --max-7d 95      same for the weekly window and, by default, the monthly window
+  kimi_quota.py --max-month 90   override the monthly threshold
   kimi_quota.py --refresh        ignore the 60 s cache
 
-An expired login token is renewed with the standard OAuth refresh grant, as Kimi itself does, and saved
-back to ~/.kimi-code/credentials/ (the server rotates refresh tokens). --no-token-refresh disables that.
+An expired login token is reported as unknown by default. --token-refresh or
+KIMI_QUOTA_TOKEN_REFRESH=1 enables the standard OAuth refresh grant, as Kimi itself does, and saves
+new credentials back to ~/.kimi-code/credentials/ (the server rotates refresh tokens).
+--no-token-refresh and KIMI_QUOTA_NO_TOKEN_REFRESH are accepted no-ops kept for compatibility.
 
 Exit codes: 0 ok or unknown, 3 a --max-* threshold was reached. The token is never printed.
 Env: KIMI_CODE_HOME, KIMI_CODE_BASE_URL.
@@ -173,15 +176,15 @@ def refresh_token(path: Path, d: dict) -> tuple[dict | None, str]:
     return new, ""
 
 
-def load_token(allow_refresh: bool = True) -> tuple[str | None, str]:
-    """Return (access_token, problem). Refreshes an expired token unless allow_refresh is false."""
+def load_token(allow_refresh: bool = False) -> tuple[str | None, str]:
+    """Return (access_token, problem), refreshing an expired token only when enabled."""
     found = _read_creds()
     if found is None:
         return None, "no Kimi login found (run `kimi login`)"
     path, d = found
     if _expiry(d) and _expiry(d) < time.time() + 30:
         if not allow_refresh:
-            return None, "access token expired"
+            return None, "token expired"
         d, problem = refresh_token(path, d)
         if d is None:
             return None, problem
@@ -273,7 +276,7 @@ def cache_path() -> Path:
     return Path(base) / "kimi-subagent" / "kimi-quota.json"
 
 
-def get_quota(refresh: bool = False, allow_token_refresh: bool = True) -> dict:
+def get_quota(refresh: bool = False, allow_token_refresh: bool = False) -> dict:
     cp = cache_path()
     if not refresh:
         try:
@@ -299,13 +302,23 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--max-5h", type=float, help="exit 3 if the 5-hour window is at least this %% used")
     ap.add_argument("--max-7d", type=float, help="exit 3 if the weekly window is at least this %% used")
+    ap.add_argument("--max-month", type=float,
+                    help="exit 3 if the monthly window is at least this %% used (defaults to --max-7d)")
     ap.add_argument("--refresh", action="store_true", help="ignore the cache")
+    ap.add_argument("--token-refresh", action="store_true",
+                    help="renew an expired login token (also KIMI_QUOTA_TOKEN_REFRESH=1)")
     ap.add_argument("--no-token-refresh", action="store_true",
-                    help="don't renew an expired login token (also KIMI_QUOTA_NO_TOKEN_REFRESH=1)")
+                    help="accepted for compatibility; token refresh is already off by default")
     a = ap.parse_args()
-    res = get_quota(a.refresh, not (a.no_token_refresh or os.environ.get("KIMI_QUOTA_NO_TOKEN_REFRESH")))
+    allow_token_refresh = a.token_refresh or os.environ.get("KIMI_QUOTA_TOKEN_REFRESH") == "1"
+    res = get_quota(a.refresh, allow_token_refresh)
     blocked = []
-    for name, limit in (("five_hour", a.max_5h), ("weekly", a.max_7d)):
+    monthly_limit = a.max_month if a.max_month is not None else a.max_7d
+    for name, limit in (
+        ("five_hour", a.max_5h),
+        ("weekly", a.max_7d),
+        ("monthly", monthly_limit),
+    ):
         w = res.get(name)
         if limit is not None and w and w["used_percent"] >= limit:
             blocked.append(f"{name} {w['used_percent']:.0f}% used, resets in {w.get('resets_in', '?')}")

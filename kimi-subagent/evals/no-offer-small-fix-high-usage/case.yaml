@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: no-offer-small-fix-high-usage
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  The usage hook reports the 5-hour limit at 84%, but this is a one-line change.
+  Claude just makes it, without offering or running Kimi.

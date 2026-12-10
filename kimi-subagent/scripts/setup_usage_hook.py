@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -46,7 +48,21 @@ def write(p: Path, data: dict) -> bool:
         shutil.copy2(p, bak)
         print(f"backup: {bak}")
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", dir=p.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if p.exists():
+            os.chmod(tmp, p.stat().st_mode)
+        os.replace(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
     return True
 
 

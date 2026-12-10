@@ -1,0 +1,3 @@
+# SSH allowed_signers format: one trusted principal and public key per line, for example:
+# releases@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... release-key
+# Replace this comment-only file with the maintainer's actual public key before signing tags.

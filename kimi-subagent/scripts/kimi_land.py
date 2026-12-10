@@ -4,6 +4,7 @@
   kimi_land.py <worktree>            apply + clean up
   kimi_land.py <worktree> --check    only check that the patch applies; change nothing
   kimi_land.py <worktree> --keep     apply but keep the worktree
+  kimi_land.py <worktree> --3way     apply with Git's three-way fallback
   kimi_land.py <worktree> --discard  throw the worktree away without applying
 
 Junk (__pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache) and dependency directories
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -43,13 +45,23 @@ def git(cwd, *args, check=True, input=None):
     return r
 
 
-def run_status(wt: Path) -> dict | None:
-    """The status kimi_run.py recorded for this worktree, if any."""
+def run_status(wt: Path) -> dict:
+    """The recorded state, including a missing status and whether a running pid is alive."""
     gd = git(wt, "rev-parse", "--absolute-git-dir", check=False).stdout.strip()
     try:
-        return json.loads((Path(gd) / "kimi-run-status.json").read_text())
-    except (OSError, json.JSONDecodeError):
-        return None
+        status = json.loads((Path(gd) / "kimi-run-status.json").read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"status": "missing", "error": f"kimi-run-status.json is missing or invalid: {exc}"}
+    if not isinstance(status, dict):
+        return {"status": "missing", "error": "kimi-run-status.json does not contain an object"}
+    if status.get("status") == "running":
+        pid = status.get("pid")
+        try:
+            os.kill(pid, 0)
+            status["pid_alive"] = True
+        except (OSError, TypeError, ValueError):
+            status["pid_alive"] = False
+    return status
 
 
 def is_packaging(path: str) -> bool:
@@ -86,7 +98,10 @@ def main() -> int:
     g.add_argument("--check", action="store_true")
     g.add_argument("--keep", action="store_true")
     g.add_argument("--discard", action="store_true")
-    ap.add_argument("--force", action="store_true", help="apply even though the Kimi run did not finish cleanly")
+    ap.add_argument("--3way", dest="three_way", action="store_true",
+                    help="let git apply fall back to a three-way merge")
+    ap.add_argument("--force", action="store_true",
+                    help="apply despite an unfinished run or Git/dependency safety changes")
     args = ap.parse_args()
 
     wt = Path(args.worktree).expanduser().resolve()
@@ -102,35 +117,69 @@ def main() -> int:
         print(f"discarded {wt}")
         return 0
 
+    rs = run_status(wt)
+    unfinished = rs.get("status") != "ok"
+    if unfinished:
+        print(f"WARNING: this Kimi run ended with status '{rs.get('status')}': {rs.get('error') or 'no error text'}\n"
+              "  Its final report may be missing, so its changes are unreviewed and any workarounds unreported.")
+    git_changes = rs.get("git_changes")
+    if git_changes:
+        print("GIT METADATA / HOOK changes detected during the Kimi run:")
+        print(json.dumps(git_changes, indent=2, ensure_ascii=False))
+    deps_changed = rs.get("deps_changed")
+    if deps_changed:
+        print("SHARED DEPENDENCY changes detected during the Kimi run:")
+        print(json.dumps(deps_changed, indent=2, ensure_ascii=False))
+    if unfinished and not (args.check or args.force):
+        sys.exit("kimi_land: refusing to apply an unfinished or unverified run. Review the worktree "
+                 "(git -C <worktree> diff), then re-run with --force, or --discard it.")
+    if (git_changes or deps_changed) and not args.force:
+        sys.exit("kimi_land: refusing to land because the run changed Git metadata/hooks or shared dependencies. "
+                 "Review the changes above, then re-run with --force, or --discard it.")
+
+    base_sha = rs.get("base_sha") or git(wt, "rev-parse", "HEAD").stdout.strip()
     excludes = [f":(exclude,glob)**/{p}" for p in JUNK]
     git(wt, "add", "-N", "--", ".", *excludes)
     try:
-        patch = subprocess.run(["git", "-C", str(wt), "diff", "HEAD", "--binary", "--", ".", *excludes],
+        patch = subprocess.run(["git", "-C", str(wt), "diff", base_sha, "--binary", "--", ".", *excludes],
                                capture_output=True).stdout
+        touched = git(wt, "diff", "--no-renames", "--name-only", "-z", base_sha, "--", ".", *excludes).stdout
     finally:
         git(wt, "reset", "-q")
     if not patch.strip():
         print("no changes in the worktree")
         return 0
 
-    rs = run_status(wt)
-    unfinished = rs is not None and rs.get("status") != "ok"
-    if unfinished:
-        print(f"WARNING: this Kimi run ended with status '{rs.get('status')}': {rs.get('error') or 'no error text'}\n"
-              "  Its final report may be missing, so its changes are unreviewed and any workarounds unreported.")
-        if not (args.check or args.force):
-            sys.exit("kimi_land: refusing to apply an unfinished run. Review the worktree "
-                     "(git -C <worktree> diff), then re-run with --force, or --discard it.")
+    touched_paths = [path for path in touched.split("\0") if path]
+    if touched_paths:
+        dirty = git(main_repo, "status", "--porcelain", "--untracked-files=no", "--", *touched_paths).stdout
+        if dirty:
+            sys.exit("kimi_land: refusing to overwrite uncommitted tracked changes in the main checkout "
+                     f"to files touched by this patch:\n{dirty.rstrip()}")
+
+    head_moved = git(main_repo, "rev-parse", "HEAD").stdout.strip() != base_sha
     pk = packaging_report(patch, main_repo)
     if pk:
         print("PACKAGING / CONFIG changes to review first (git diff these files):")
         print("\n".join(pk))
 
-    apply_args = ["apply", "--check"] if args.check else ["apply"]
+    if head_moved and not args.three_way:
+        checked = subprocess.run(["git", "-C", str(main_repo), "apply", "--check"],
+                                 input=patch, capture_output=True)
+        if checked.returncode != 0:
+            sys.exit("kimi_land: HEAD moved since base_sha and the patch fails `git apply --check`; "
+                     "review the change and re-run with --3way, or update the worktree:\n"
+                     f"{checked.stderr.decode()}")
+
+    apply_args = ["apply"]
+    if args.check:
+        apply_args.append("--check")
+    if args.three_way:
+        apply_args.append("--3way")
     r = subprocess.run(["git", "-C", str(main_repo), *apply_args], input=patch, capture_output=True)
     if r.returncode != 0:
-        sys.exit("kimi_land: patch does not apply to the main checkout "
-                 f"(it probably changed since the worktree was created):\n{r.stderr.decode()}")
+        suggestion = " Re-run with --3way after reviewing the conflict." if head_moved and not args.three_way else ""
+        sys.exit(f"kimi_land: patch does not apply to the main checkout.{suggestion}\n{r.stderr.decode()}")
     if args.check:
         print("patch applies cleanly")
         return 0

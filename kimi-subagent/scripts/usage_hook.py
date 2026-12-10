@@ -23,7 +23,8 @@ STALE_AFTER = 6 * 3600  # ignore a cache no status line has refreshed for this l
 NUDGE = ("If this request is substantial self-contained work (a multi-file feature, a test suite, a "
          "refactor, a bulk edit, a broad codebase review), offer in one line, before starting, to "
          "delegate it to Kimi with the kimi-subagent skill, and wait for a yes. Don't offer for "
-         "questions, small fixes, or work that needs back-and-forth with the user.")
+         "questions, small fixes, or work that needs back-and-forth with the user, and don't "
+         "offer again for a task you already offered for or the user declined.")
 
 
 def emit(msg: str) -> int:

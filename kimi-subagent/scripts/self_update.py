@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast-forward an auto-update installation without blocking session startup."""
+"""Update an auto-update installation to the newest verified release tag."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,12 @@ def repository_root() -> Path:
 
 def cache_dir() -> Path:
     return Path.home() / ".cache" / "kimi-subagent"
+
+
+def allowed_signers_path() -> Path:
+    config = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(config) if config else Path.home() / ".config"
+    return base / "kimi-subagent" / "allowed_signers"
 
 
 def stamp_path() -> Path:
@@ -67,6 +73,24 @@ def head(repo: Path) -> Optional[str]:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def current_tag(repo: Path) -> Optional[str]:
+    result = git(repo, ["tag", "--points-at", "HEAD", "--list", "v*", "--sort=-version:refname"])
+    tags = result.stdout.splitlines() if result.returncode == 0 else []
+    return tags[0] if tags else None
+
+
+def verify_tag(repo: Path, tag: str, signers: Path) -> subprocess.CompletedProcess:
+    return git(
+        repo,
+        [
+            "-c",
+            f"gpg.ssh.allowedSignersFile={signers}",
+            "verify-tag",
+            tag,
+        ],
+    )
+
+
 def update(repo: Path) -> None:
     try:
         status = git(repo, ["status", "--porcelain"])
@@ -77,14 +101,19 @@ def update(repo: Path) -> None:
             log("skipped: working tree is not clean")
             return
 
-        upstream = git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        if upstream.returncode != 0:
-            log("skipped: current branch has no upstream")
+        signers = allowed_signers_path()
+        if not signers.is_file():
+            log(f"skipped: no trusted signer file at {signers}")
+            return
+
+        current = current_tag(repo)
+        if current is None:
+            log("skipped: HEAD is not at a v* release tag")
             return
 
         before = head(repo)
         try:
-            fetched = git(repo, ["fetch", "--quiet"])
+            fetched = git(repo, ["fetch", "--quiet", "--tags", "origin"])
         except subprocess.TimeoutExpired:
             log("failed: git fetch timed out after 30 seconds")
             return
@@ -92,18 +121,29 @@ def update(repo: Path) -> None:
             log(f"failed: git fetch failed: {output_detail(fetched)}")
             return
 
-        merged = git(repo, ["merge", "--ff-only", "@{u}"])
-        if merged.returncode != 0:
-            log(
-                "skipped: history diverged or merge was not fast-forward; "
-                f"left unchanged: {output_detail(merged)}"
-            )
+        listed = git(repo, ["tag", "--list", "v*", "--sort=-version:refname"])
+        if listed.returncode != 0:
+            log(f"failed: could not list tags: {output_detail(listed)}")
             return
-        after = head(repo)
-        if before == after:
-            log("updated: already up to date")
-        else:
-            log(f"updated: fast-forwarded {before or 'unknown'} to {after or 'unknown'}")
+
+        for tag in listed.stdout.splitlines():
+            if tag == current:
+                log(f"updated: already up to date at {current}")
+                return
+            verified = verify_tag(repo, tag, signers)
+            if verified.returncode != 0:
+                log(f"skipped: tag {tag} is unsigned or unverifiable: {output_detail(verified)}")
+                continue
+
+            checked_out = git(repo, ["checkout", "--quiet", "--detach", f"refs/tags/{tag}"])
+            if checked_out.returncode != 0:
+                log(f"failed: could not check out {tag}: {output_detail(checked_out)}")
+                return
+            after = head(repo)
+            log(f"updated: {current}..{tag} ({before or 'unknown'}..{after or 'unknown'})")
+            return
+
+        log(f"updated: no verified v* tag newer than {current}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"failed: {exc}")
 

@@ -17,33 +17,33 @@ You don't have to name Kimi, but for unprompted offers you need the optional [us
 | Piece | What it does |
 |---|---|
 | `kimi-subagent/SKILL.md` | Tells Claude when to delegate, how to write a brief, which model and effort to pick, the safety rules, and how to review and merge Kimi's work |
-| `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree to your checkout as uncommitted changes, leaves out junk and dependency links, and removes the worktree (`--check`, `--discard`) |
+| `kimi-subagent/scripts/kimi_land.py` | Applies a Kimi worktree as uncommitted changes, including commits made inside it (diffs against `base_sha`); leaves out junk and dependency links, checks run, git and dependency safety, and removes the worktree (`--check`, `--keep`, `--3way`, `--discard`) |
 | `kimi-subagent/scripts/kimi_run.py` | Wrapper (stdlib Python) around `kimi -p --output-format stream-json`: picks the model and effort, isolates writes, parses the stream, finds token usage and errors in Kimi's session log, and prints a summary |
 | `kimi-subagent/scripts/kimi_quota.py` | Checks Kimi's own 5-hour, weekly and monthly limits and their reset times (same endpoint as Kimi's `/usage`; experimental, so failures read as "unknown" and never block). Claude runs it before large delegations |
 | `kimi-subagent/scripts/usage_statusline.py`, `usage_hook.py`, `setup_usage_hook.py` | Optional usage-aware delegation (see below) and hook registration |
-| `kimi-subagent/scripts/self_update.py` | Throttled, non-blocking fast-forward updates for auto-update installs |
+| `kimi-subagent/scripts/self_update.py` | Throttled, non-blocking updates between verified signed release tags for auto-update installs |
 | `kimi-subagent/agents/readonly.md` | Kimi agent profile without Write, Edit or Bash, used for read-only reviews |
 | `kimi-subagent/references/workflow.md` | Merging a worktree, follow-ups, parallel runs, troubleshooting (read only when needed) |
 | `kimi-subagent/references/kimi-cli.md` | Condensed Kimi Code CLI reference: flags, stream-json format, config, sessions |
 
 The wrapper runs in one of two modes:
-- **`--mode read`** (the default) runs Kimi in place with the read-only profile, so it can't modify anything.
-- **`--mode write`** creates a fresh detached **git worktree** under `~/.kimi-code/worktrees/` (or `$KIMI_CODE_HOME/worktrees/`). Your checkout stays untouched until Claude, or you, review the diff and apply it. In a directory that isn't a git repo it refuses unless you pass `--in-place`.
+- **`--mode read`** (the default) runs Kimi in place with an allowlisted read-only profile. It can't modify files or run commands, but it can browse the web.
+- **`--mode write`** creates a fresh detached **git worktree** under `~/.kimi-code/worktrees/` (or `$KIMI_CODE_HOME/worktrees/`). The worktree tracks changes; it is not a sandbox. Your checkout stays untouched until Claude, or you, review the diff and apply it. In a directory that isn't a git repo it refuses unless you pass `--in-place`.
 
-Kimi's headless mode auto-approves every action, so write mode always isolates it unless you opt out. The wrapper also hides your Claude skills from Kimi by default (`--skills-dir` set to an empty folder). Otherwise Kimi would try to follow them, including this one.
+Kimi's headless mode auto-approves every action, so write mode always uses a worktree unless you opt out. Git hooks and config, and linked dependencies, are fingerprinted before and after the run, and changes block landing without `--force`. The wrapper also hides your Claude skills from Kimi by default (`--skills-dir` set to an empty folder). Otherwise Kimi would try to follow them, including this one.
 
 ## Does it save Claude tokens?
 
-Yes, but only when the task is big enough. On two multi-file features in a ~300-line app, with quality equal in every case (all objective checks passed):
+Not for small tasks: delegation costs slightly more in these measurements because the brief, coordination and review add overhead. On two multi-file features in a ~300-line app, with quality equal in every case (all objective checks passed):
 
 | Task | Claude alone | Claude + Kimi (first draft of the skill) | Claude + Kimi (current) |
 |---|---|---|---|
 | budgets feature | 43.3k | 54.4k | 43.8k |
 | CSV import | 46.9k | 65.4k | 48.4k |
 
-These are Claude tokens only; Kimi's usage goes to your Kimi plan. Every Claude Code session has a fixed base of about 35k tokens, so tasks this small leave little to save. The first draft cost more because Claude read the whole codebase, then read Kimi's entire diff and re-ran its tests. The skill now tells Claude to write the brief without reading the code, make Kimi bring evidence, and check only the tests and the risky hunks.
+These are Claude tokens only; Kimi's usage goes to your Kimi plan. Every Claude Code session has a fixed base of about 35k tokens, and both current delegated runs cost slightly more than Claude alone. The first draft cost still more because Claude read the whole codebase, then read Kimi's entire diff and re-ran its tests. The skill now tells Claude to write the brief without reading the code, make Kimi bring evidence, and check only the tests and the risky hunks.
 
-Savings grow with tasks where Claude alone would spend hundreds of thousands of tokens exploring, editing and re-running tests. Delegation also keeps that work out of Claude's context window, and the review mode gives you a second model's opinion.
+Savings are expected only on larger work where Claude alone would spend hundreds of thousands of tokens exploring, editing and re-running tests. Measure that trade-off on a representative workload with `python3 kimi-subagent/evals-live/run_live.py --baseline`, which compares delegated runs against Claude-alone baseline runs. Delegation also keeps large amounts of work out of Claude's context window, and review mode gives you a second model's opinion. The optional usage hook has its own small per-prompt overhead: its low-usage nudge is about 50 tokens on every prompt.
 
 ## Requirements
 
@@ -78,16 +78,19 @@ To uninstall: `rm ~/.claude/skills/kimi-subagent`.
 ## Auto-update
 
 ```bash
-./install.sh --auto-update                 # use this checkout's origin, or the GitHub URL
-./install.sh --auto-update <URL>            # use a specific Git remote
-./install.sh --remove-auto-update          # remove only the SessionStart hook
+./install.sh --auto-update --signer <allowed_signers-file>  # pin trusted release signing keys
+./install.sh --auto-update --signer '<allowed_signers-line>' # or pin one line directly
+./install.sh --auto-update <URL> --signer <file>             # use a specific Git remote
+./install.sh --remove-auto-update                            # remove only the SessionStart hook
 ```
 
-Auto-update clones into `${XDG_DATA_HOME:-~/.local/share}/kimi-subagent-skill`, links the skill there, and registers a `SessionStart` hook. If a different skill is already installed, the installer refuses unless you pass `--force`. Removing the hook leaves the clone and skill link in place.
+Auto-update clones into `${XDG_DATA_HOME:-~/.local/share}/kimi-subagent-skill`, checks out the newest verified `v*` tag detached, links the skill there, and registers a `SessionStart` hook. It never tracks or installs `main`. If a different skill is already installed, the installer refuses unless you pass `--force`. Removing the hook leaves the clone and skill link in place.
 
-At session start, the hook exits immediately when disabled, when no auto-update marker is present, or when the last check was under **6 hours** ago. Otherwise it starts a detached update: only a clean clone on a branch with an upstream is fetched and fast-forwarded. Dirty or diverged checkouts are left alone, and updates take effect at the next session start. Development checkouts have no marker and are never pulled.
+**Trust model:** only tags whose SSH signature passes `git verify-tag` with the pinned signer file are eligible. `--signer` accepts either a file or one line in SSH `allowed_signers` format and stores it at `${XDG_CONFIG_HOME:-~/.config}/kimi-subagent/allowed_signers`, outside the clone so an update cannot replace it. Without `--signer`, the repository's `ALLOWED_SIGNERS` is trusted on first use, printed for confirmation, and pinned there; later runs reuse the pinned file. If neither source contains a key, installation fails rather than trusting an unsigned checkout. Unsigned tags, tags signed by another key, and unverifiable tags are skipped. Installation also fails if no verified `v*` tag exists.
 
-Each update attempt logs one line to `~/.cache/kimi-subagent/update.log`. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out.
+At session start, the hook exits immediately when disabled, when no auto-update marker is present, or when the last check was under **6 hours** ago. Otherwise it starts a detached update: it fetches tags and selects the newest verified `v*` tag newer than the current one. Only a clean clone is checked out, at the verified tag's commit; dirty checkouts are left alone. Updates take effect at the next session start. Development checkouts have no marker and are never fetched.
+
+Each update attempt logs to `~/.cache/kimi-subagent/update.log`, including the old and new tag range or any skipped tag. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out.
 
 ## Usage-aware delegation
 
@@ -125,6 +128,8 @@ python3 $L <worktree> --check    # does Kimi's change still apply cleanly?
 python3 $L <worktree>            # apply it uncommitted and remove the worktree
 ```
 
+`kimi_quota.py` does not refresh an expired login token by default: it returns `status: unknown` with reason `token expired`. Pass `--token-refresh` or set `KIMI_QUOTA_TOKEN_REFRESH=1` to opt in. Refresh uses Kimi Code's public OAuth client id and saves the rotated credentials atomically. The older `--no-token-refresh` flag and `KIMI_QUOTA_NO_TOKEN_REFRESH` environment variable remain accepted no-ops.
+
 Example output:
 
 ```
@@ -136,7 +141,7 @@ worktree: ~/.kimi-code/worktrees/wd_app_…/kimi-20261207-221846
 changes:
    M calc.py
   ?? test_calc.py
-logs: /tmp/kimi-runs/20261207-221846-282059  (transcript.jsonl, final.md, result.json)
+logs: ~/.cache/kimi-subagent/runs/20261207-221846-282059  (transcript.jsonl, final.md, result.json)
 --- final answer ---
 Fixed add() …
 ```
@@ -147,7 +152,7 @@ Pass `-m <alias>` (the `kimi-code/` prefix is optional) and `-e low|high|max`. E
 
 ### Dependencies and parallel writes
 
-For a new write worktree, `--deps link` (the default) symlinks each existing, gitignored `node_modules`, `.venv` or `venv` found at `--cwd` or the repository root. They remain shared with the checkout, so Kimi is told not to install, update or delete their packages. `--deps none` disables linking. The result's `deps_linked` lists the linked relative paths.
+For a new write worktree, `--deps link` (the default) symlinks each existing, gitignored `node_modules`, `.venv` or `venv` found at `--cwd` or the repository root. They remain shared with the checkout, so Kimi is told to treat them as read-only. The runner fingerprints them before and after the run; changes appear in `deps_changed`, and landing then needs `--force` after review. `--deps none` disables linking. The result's `deps_linked` lists the linked relative paths.
 
 `KIMI_RUN_MAX_WRITES` limits concurrent writes across wrapper processes (default 2), including resumed write sessions. A process without a slot polls every 2 seconds and prints one waiting line; waiting counts against `--timeout`, and a wait timeout never starts Kimi. Read runs are not limited. Slots are `flock` files under the log root and release automatically when a process exits.
 
@@ -184,8 +189,13 @@ All cases make real, billed calls to Claude, and the live ones to Kimi as well.
 python3 kimi-subagent/evals-live/run_live.py --dry-run                 # scaffold and print commands only
 python3 kimi-subagent/evals-live/run_live.py                          # all five cases, one run each
 python3 kimi-subagent/evals-live/run_live.py 'delegate-*' --runs 3 --keep
+python3 kimi-subagent/evals-live/run_live.py budgets-feature --baseline --runs 3   # compare with Claude alone
 python3 kimi-subagent/evals-live/run_live.py --no-judge-tools  # evidence-only judging
 ```
+
+Before each delegated run the runner checks Kimi's quota (`kimi_quota.py --max-5h 85 --max-7d 95`) and stops if a limit is nearly used, since the skill would then rightly refuse to delegate and every Kimi grader would fail; `--ignore-quota` skips the check.
+
+`--baseline` also runs every selected case without the skill, with `do the task yourself; Kimi is unavailable` appended to the system prompt. It skips the Kimi-specific graders for that arm and prints mean Claude tokens and cost for delegated vs baseline side by side; baseline artifacts go in `baseline-run-N` next to `run-N`.
 
 **Live runs make real, billed Claude and Kimi calls and are unsandboxed. The allowed tools are auto-approved in temporary work dirs as the current user.** Judges can use `Read`, `Glob`, `Grep`, and `Bash` unsandboxed, but only in a throwaway copy of the final work dir, with the harness's `.claude` link excluded. `--no-judge-tools` restores evidence-only judging. The runner disables the usage nudge with `KIMI_USAGE_HOOK=off`. Each case loads the repo skill through the work dir's `.claude/skills/kimi-subagent` symlink and project-only settings, so the repo copy takes precedence over an installed user copy. Results record the resolved symlink and whether its path appears in the trace.
 

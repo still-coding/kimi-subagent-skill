@@ -35,8 +35,16 @@ def kimi_home() -> Path:
 
 
 def default_log_root() -> Path:
-    base = os.environ.get("KIMI_RUN_LOG_DIR") or os.environ.get("TMPDIR") or "/tmp"
-    return Path(base) / "kimi-runs"
+    override = os.environ.get("KIMI_RUN_LOG_DIR")
+    if override:
+        return Path(override) / "kimi-runs"
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return cache / "kimi-subagent" / "runs"
+
+
+def private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.chmod(0o700)
 
 
 def is_git_repo(path: Path) -> bool:
@@ -64,6 +72,100 @@ def create_worktree(cwd: Path, name: str, base: str | None) -> tuple[Path, Path]
     if r.returncode != 0:
         sys.exit(f"kimi_run: git worktree add failed:\n{r.stderr.strip()}")
     return worktree, worktree / cwd.relative_to(repo_root)
+
+
+def common_git_dir(path: Path) -> Path:
+    common = Path(git(path, "rev-parse", "--git-common-dir"))
+    return common.resolve() if common.is_absolute() else (path / common).resolve()
+
+
+def private_git_dir(path: Path) -> Path:
+    return Path(git(path, "rev-parse", "--absolute-git-dir"))
+
+
+def write_run_status(worktree: Path, **fields) -> None:
+    path = private_git_dir(worktree) / "kimi-run-status.json"
+    try:
+        current = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        current = {}
+    current.update(fields)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(current, indent=2, ensure_ascii=False))
+    temporary.replace(path)
+
+
+def git_safety_snapshot(common: Path, cwd: Path) -> dict:
+    hooks = []
+    hook_dir = common / "hooks"
+    try:
+        entries = sorted(hook_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        entries = []
+    for entry in entries:
+        try:
+            st = entry.lstat()
+            if entry.is_symlink():
+                content = os.readlink(entry).encode()
+            elif entry.is_file():
+                content = entry.read_bytes()
+            else:
+                content = None
+            hooks.append({
+                "name": entry.name,
+                "size": st.st_size,
+                "mtime": st.st_mtime_ns,
+                "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+            })
+        except OSError as exc:
+            hooks.append({"name": entry.name, "error": str(exc)})
+    config = subprocess.run(
+        ["git", "-C", str(cwd), "config", "--local", "--list"],
+        capture_output=True, text=True,
+    )
+    return {
+        "hooks": hooks,
+        "config": config.stdout,
+        "config_returncode": config.returncode,
+        "config_stderr": config.stderr,
+    }
+
+
+def snapshot_change(before: dict, after: dict) -> dict | None:
+    return None if before == after else {"before": before, "after": after}
+
+
+def dependency_fingerprint(path: Path) -> dict:
+    try:
+        top_level = sorted(p.name for p in path.iterdir())
+    except OSError:
+        top_level = []
+    markers = {}
+    for name in (".package-lock.json", "pyvenv.cfg"):
+        try:
+            st = (path / name).stat()
+            markers[name] = {"mtime": st.st_mtime_ns, "size": st.st_size}
+        except OSError:
+            markers[name] = None
+    site_packages = {}
+    for pattern in ("lib/python*/site-packages", "lib64/python*/site-packages", "Lib/site-packages"):
+        for directory in path.glob(pattern):
+            if not directory.is_dir():
+                continue
+            try:
+                listing = sorted(p.name for p in directory.iterdir())
+            except OSError:
+                listing = []
+            site_packages[directory.relative_to(path).as_posix()] = listing
+    return {"top_level": top_level, "markers": markers, "site_packages": site_packages}
+
+
+def dependency_change(before: dict, after: dict) -> dict:
+    return {
+        name: {"before": before[name], "after": after[name]}
+        for name in before.keys() | after.keys()
+        if before.get(name) != after.get(name)
+    }
 
 
 def link_dependencies(cwd: Path, worktree: Path, deps: str) -> list[str]:
@@ -100,9 +202,9 @@ def dependency_note(linked: list[str]) -> str:
         return "Dependencies are not installed in this worktree."
     paths = ", ".join(linked)
     if len(linked) == 1:
-        return (f"Dependencies: {paths} is symlinked from the main checkout and shared with it. "
+        return (f"Dependencies: {paths} is symlinked from the main checkout; it is shared and read-only. "
                 "Use it, but do not install, update or delete packages in it.")
-    return (f"Dependencies: {paths} are symlinked from the main checkout and shared with it. "
+    return (f"Dependencies: {paths} are symlinked from the main checkout; they are shared and read-only. "
             "Use them, but do not install, update or delete packages in them.")
 
 
@@ -118,8 +220,9 @@ def write_limit() -> int:
 
 
 def acquire_write_slot(limit: int, deadline: float):
+    private_dir(default_log_root())
     lock_dir = default_log_root() / "write-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    private_dir(lock_dir)
     announced = False
     while True:
         for index in range(limit):
@@ -147,18 +250,24 @@ def find_session_dir(session_id: str) -> Path | None:
     return None
 
 
-def guess_session_dir(cwd: str, since_ms: int) -> Path | None:
-    best = None
+def session_dirs_for_cwd(cwd: str) -> set[Path]:
+    sessions = set()
     for state in (kimi_home() / "sessions").glob("*/session_*/state.json"):
         try:
             st = json.loads(state.read_text())
         except (OSError, json.JSONDecodeError):
             continue
-        created = st.get("createdAt", 0)
-        if created >= since_ms and st.get("cwd") == cwd:
-            if best is None or created > best[0]:
-                best = (created, state.parent)
-    return best[1] if best else None
+        if st.get("cwd") == cwd:
+            sessions.add(state.parent.resolve())
+    return sessions
+
+
+def guess_session_dir(cwd: str, existing: set[Path]) -> Path | None:
+    created = session_dirs_for_cwd(cwd) - existing
+    if len(created) > 1:
+        names = ", ".join(sorted(path.name for path in created))
+        raise RuntimeError(f"ambiguous new Kimi sessions for {cwd}: {names}")
+    return next(iter(created)) if created else None
 
 
 def read_session_wire(session_dir: Path, since_ms: int) -> dict:
@@ -237,7 +346,7 @@ def main() -> int:
                     help="let kimi auto-load user/project skills (off by default: Claude's skills confuse it)")
     ap.add_argument("--timeout", type=int, default=1800,
                     help="seconds allowed for write-slot wait plus kimi execution (default 1800)")
-    ap.add_argument("--log-dir", help="where to save transcript + result.json (default: $TMPDIR/kimi-runs/<ts>)")
+    ap.add_argument("--log-dir", help="where to save transcript + result.json (default: $XDG_CACHE_HOME/kimi-subagent/runs/<ts>)")
     ap.add_argument("--max-answer-chars", type=int, default=6000,
                     help="truncate the printed final answer (full text is always saved)")
     ap.add_argument("--json", action="store_true", help="print result.json instead of the text summary")
@@ -252,8 +361,12 @@ def main() -> int:
         sys.exit(f"kimi_run: --cwd {cwd} is not a directory")
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    log_dir = Path(args.log_dir) if args.log_dir else default_log_root() / f"{stamp}-{os.getpid()}"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    if args.log_dir:
+        log_dir = Path(args.log_dir)
+    else:
+        private_dir(default_log_root())
+        log_dir = default_log_root() / f"{stamp}-{os.getpid()}"
+    private_dir(log_dir)
     t0 = time.monotonic()
     deadline = t0 + args.timeout
 
@@ -271,6 +384,7 @@ def main() -> int:
     use_worktree = False
     worktree = None
     worktree_name = None
+    base_sha = None
     deps_linked: list[str] = []
     if args.session:
         cmd += ["-S", args.session]  # resumed sessions keep their own cwd / worktree and agent
@@ -293,11 +407,11 @@ def main() -> int:
         if args.mode == "write" and not args.in_place:
             if not is_git_repo(cwd):
                 sys.exit(f"kimi_run: {cwd} is not a git repo, so write mode cannot isolate kimi in a "
-                         "worktree. Ask the user, then re-run with --in-place (or `git init` + commit first).")
+                         "worktree. Ask the user, then re-run with --in-place (or `git init` and make a first commit).")
             use_worktree = True
             worktree_name = args.worktree or f"kimi-{stamp}-{os.getpid()}"
-            if git(cwd, "status", "--porcelain", "--untracked-files=no"):
-                notes.append("main checkout has uncommitted changes to tracked files; the worktree starts "
+            if git(cwd, "status", "--porcelain", "--untracked-files=all"):
+                notes.append("main checkout has uncommitted or untracked changes; the worktree starts "
                              f"from {args.worktree_base or 'HEAD'} and does NOT include them")
 
     for d in [*args.add_dir, *extra_dirs]:
@@ -308,6 +422,8 @@ def main() -> int:
     stderr_path = log_dir / "stderr.txt"
 
     limited_write = args.mode == "write" or bool(args.session and "/worktrees/" in str(cwd))
+    if args.session and limited_write and is_git_repo(cwd):
+        worktree = git(cwd, "rev-parse", "--show-toplevel")
     slot = None
     limit = None
     waiting_timed_out = False
@@ -318,8 +434,26 @@ def main() -> int:
 
     proc = None
     timed_out = False
+    interrupted_by = None
     started_ms = int(time.time() * 1000)
     run_cwd = cwd
+    safety_target = None
+    git_before = None
+    deps_before = {}
+    git_changes = None
+    deps_changed = {}
+    existing_sessions = set()
+    previous_handlers = {}
+
+    def handle_interrupt(signum, _frame):
+        nonlocal interrupted_by
+        interrupted_by = signum
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
     try:
         if not waiting_timed_out:
             if use_worktree:
@@ -327,12 +461,38 @@ def main() -> int:
                 worktree = str(wt)
                 deps_linked = link_dependencies(cwd, wt, args.deps)
                 cmd[2] = dependency_note(deps_linked) + "\n" + prompt
+            if worktree:
+                wt = Path(worktree)
+                try:
+                    old_status = json.loads((private_git_dir(wt) / "kimi-run-status.json").read_text())
+                    base_sha = old_status.get("base_sha")
+                except (OSError, json.JSONDecodeError):
+                    pass
+                base_sha = base_sha or git(wt, "rev-parse", "HEAD")
+                write_run_status(wt, status="running", pid=os.getpid(), pgid=os.getpgid(0),
+                                 base_sha=base_sha, git_changes=None, deps_changed={})
+                safety_target = wt
+            elif args.mode == "write" and is_git_repo(cwd):
+                safety_target = cwd
+                base_sha = git(cwd, "rev-parse", "HEAD")
+            if safety_target is not None:
+                git_before = git_safety_snapshot(common_git_dir(safety_target), safety_target)
+            if deps_linked:
+                repo_root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+                deps_before = {name: dependency_fingerprint(repo_root / name) for name in deps_linked}
             (log_dir / "command.txt").write_text(
                 " ".join(json.dumps(c) if " " in c else c for c in cmd) + "\n")
+            existing_sessions = session_dirs_for_cwd(str(run_cwd))
             started_ms = int(time.time() * 1000)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers[sig] = signal.signal(sig, handle_interrupt)
             with open(transcript, "w") as out, open(stderr_path, "w") as err:
                 proc = subprocess.Popen(cmd, cwd=run_cwd, env=env, stdout=out, stderr=err,
                                         stdin=subprocess.DEVNULL, start_new_session=True)
+                if worktree:
+                    write_run_status(Path(worktree), pid=proc.pid, pgid=proc.pid)
+                if interrupted_by is not None:
+                    os.killpg(proc.pid, signal.SIGTERM)
                 try:
                     proc.wait(timeout=max(0.001, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
@@ -347,9 +507,18 @@ def main() -> int:
             transcript.touch()
             stderr_path.touch()
     finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
         if slot is not None:
             slot.close()
     duration = round(time.monotonic() - t0, 1)
+    if safety_target is not None and git_before is not None:
+        git_after = git_safety_snapshot(common_git_dir(safety_target), safety_target)
+        git_changes = snapshot_change(git_before, git_after)
+    if deps_before:
+        repo_root = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+        deps_after = {name: dependency_fingerprint(repo_root / name) for name in deps_linked}
+        deps_changed = dependency_change(deps_before, deps_after)
 
     # ---- parse stream-json transcript
     final_answer = None
@@ -382,17 +551,17 @@ def main() -> int:
     stderr_text = stderr_path.read_text(errors="replace")
 
     wire = {}
+    session_error = None
     sdir = find_session_dir(session_id) if session_id else None
-    if sdir is None:
-        # Failed runs print no resume hint; find the session this run created by cwd + time.
-        sdir = guess_session_dir(str(run_cwd), started_ms - 2000)
+    if sdir is None and proc is not None:
+        try:
+            sdir = guess_session_dir(str(run_cwd), existing_sessions)
+        except RuntimeError as exc:
+            session_error = str(exc)
         if sdir is not None:
             session_id = session_id or sdir.name
     if sdir:
         wire = read_session_wire(sdir, started_ms - 1000)
-
-    if args.session and worktree is None and "/worktrees/" in str(cwd):
-        worktree = str(cwd)  # resumed a session that lives in a kimi worktree
 
     changes = None
     target = Path(worktree) if worktree else (cwd if args.mode == "write" or args.session else None)
@@ -402,12 +571,16 @@ def main() -> int:
             # Linked dependency dirs show up as untracked symlinks; they aren't Kimi's changes.
             "status": git(target, "status", "--short", "--untracked-files=all", "--", ".",
                           *[f":(top,exclude){d}" for d in deps_linked]),
-            "diffstat": git(target, "diff", "--stat", "HEAD", "--", "."),
+            "diffstat": git(target, "diff", "--stat", base_sha or "HEAD", "--", "."),
         }
 
     exit_code = proc.returncode if proc is not None else None
-    if timed_out or waiting_timed_out:
+    if interrupted_by is not None:
+        status = "interrupted"
+    elif timed_out or waiting_timed_out:
         status = "timeout"
+    elif session_error:
+        status = "error"
     elif exit_code == 0:
         status = "ok"
     elif exit_code == 4:
@@ -416,9 +589,13 @@ def main() -> int:
         status = "error"
 
     error_msg = None
-    if waiting_timed_out:
+    if interrupted_by is not None:
+        error_msg = f"interrupted by {signal.Signals(interrupted_by).name}"
+    elif waiting_timed_out:
         error_msg = (f"timed out after {args.timeout}s waiting for one of {limit} write slots "
                      "(KIMI_RUN_MAX_WRITES); kimi was not started")
+    elif session_error:
+        error_msg = session_error
     elif wire.get("turn_error"):
         e = wire["turn_error"]
         error_msg = f"{e.get('code', '')}: {e.get('message', '')}".strip(": ")
@@ -442,7 +619,10 @@ def main() -> int:
         "mode": "resume" if args.session else ("write-in-place" if args.in_place and args.mode == "write" else args.mode),
         "cwd": str(cwd),
         "worktree": worktree,
+        "base_sha": base_sha,
         "deps_linked": deps_linked,
+        "git_changes": git_changes,
+        "deps_changed": deps_changed,
         "duration_s": duration,
         "usage": wire.get("usage"),
         "tool_calls": dict(tools),
@@ -458,9 +638,8 @@ def main() -> int:
         # Lets kimi_land.py refuse a run that died (quota, error, timeout). Lives in the worktree's private
         # git dir, so it is never part of the diff. A resumed run overwrites it.
         try:
-            gd = Path(git(Path(worktree), "rev-parse", "--absolute-git-dir").strip())
-            (gd / "kimi-run-status.json").write_text(json.dumps(
-                {"status": status, "error": error_msg, "session_id": session_id}))
+            write_run_status(Path(worktree), status=status, error=error_msg, session_id=session_id,
+                             base_sha=base_sha, git_changes=git_changes, deps_changed=deps_changed)
         except Exception:
             pass
 
@@ -485,6 +664,10 @@ def main() -> int:
         p(f"  land it:  python3 {Path(__file__).with_name('kimi_land.py')} {worktree}   (--discard to drop)")
     if changes is not None:
         p("changes:\n  " + (changes["status"].replace("\n", "\n  ") if changes["status"] else "(none)"))
+    if git_changes:
+        p("git metadata changes:\n" + json.dumps(git_changes, indent=2, ensure_ascii=False))
+    if deps_changed:
+        p("shared dependency changes:\n" + json.dumps(deps_changed, indent=2, ensure_ascii=False))
     for n in notes:
         p(f"note: {n}")
     p(f"logs: {log_dir}  (transcript.jsonl, final.md, result.json)")

@@ -24,6 +24,7 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_RESULTS_DIR = CASES_DIR / "results"
 NON_GIT_CASES = {"followup-same-session"}
 JUDGE_TIMEOUT_SECONDS = 300
+BASELINE_SYSTEM_NOTE = "do the task yourself; Kimi is unavailable"
 HOOK_RE = re.compile(
     r"<user-prompt-submit-hook>\s*(.*?)\s*</user-prompt-submit-hook>",
     re.DOTALL,
@@ -260,7 +261,7 @@ def parse_judge_answer(text: str) -> Dict[str, Any]:
     return {"pass": False, "reason": f"Unparseable judge answer: {excerpt}"}
 
 
-def build_run_command(case: Case, model: Optional[str]) -> List[str]:
+def build_run_command(case: Case, model: Optional[str], baseline: bool = False) -> List[str]:
     command = [
         "claude",
         "-p",
@@ -275,8 +276,11 @@ def build_run_command(case: Case, model: Optional[str]) -> List[str]:
         "--setting-sources",
         "project",
     ]
-    if case.hook:
-        command.extend(["--append-system-prompt", case.hook])
+    system_notes = [case.hook] if case.hook else []
+    if baseline:
+        system_notes.append(BASELINE_SYSTEM_NOTE)
+    if system_notes:
+        command.extend(["--append-system-prompt", "\n\n".join(system_notes)])
     if model:
         command.extend(["--model", model])
     return command
@@ -289,6 +293,7 @@ def build_judge_prompt(
     diff: str,
     listing: str,
     judge_tools: bool = True,
+    baseline: bool = False,
 ) -> str:
     behaviour_check = (
         "The current directory is a copy of the final work dir; you may run commands "
@@ -296,10 +301,15 @@ def build_judge_prompt(
         if judge_tools
         else ""
     )
+    harness_note = (
+        "The harness did not link the kimi-subagent skill and told Claude that Kimi was unavailable."
+        if baseline
+        else "The harness created .claude/skills/kimi-subagent; it is not part of the outcome."
+    )
     return f"""Grade one live delegation eval criterion using the evidence below.
 Return only a JSON object in exactly this form: {{"pass": true, "reason": "short evidence-based reason"}}
 Use false when the evidence is missing, ambiguous, or shows the criterion was not met.
-The harness created .claude/skills/kimi-subagent; it is not part of the outcome.
+{harness_note}
 {behaviour_check}
 ## Pass criterion
 {grader_text}
@@ -346,7 +356,9 @@ def run_checked(command: Sequence[str], cwd: Path) -> None:
         )
 
 
-def scaffold_case(case: Case, work_dir: Path, run_dir: Path) -> Tuple[List[str], bool]:
+def scaffold_case(
+    case: Case, work_dir: Path, run_dir: Path, link_skill: bool = True
+) -> Tuple[List[str], bool]:
     run_checked(["bash", str(case.scaffold_script.resolve())], work_dir)
     use_repo = case.name not in NON_GIT_CASES
     if use_repo:
@@ -368,9 +380,10 @@ def scaffold_case(case: Case, work_dir: Path, run_dir: Path) -> Tuple[List[str],
     exclude = metadata_dir / "info" / "exclude"
     with exclude.open("a") as stream:
         stream.write("\n.claude/\n")
-    skill_link = work_dir / ".claude" / "skills" / "kimi-subagent"
-    skill_link.parent.mkdir(parents=True, exist_ok=True)
-    skill_link.symlink_to(SKILL_DIR, target_is_directory=True)
+    if link_skill:
+        skill_link = work_dir / ".claude" / "skills" / "kimi-subagent"
+        skill_link.parent.mkdir(parents=True, exist_ok=True)
+        skill_link.symlink_to(SKILL_DIR, target_is_directory=True)
     return git, use_repo
 
 
@@ -504,10 +517,11 @@ def grade_criterion(
     env: Dict[str, str],
     work_dir: Path,
     judge_tools: bool,
+    baseline: bool = False,
 ) -> Dict[str, Any]:
     grader_text = grader.read_text()
     prompt = build_judge_prompt(
-        grader_text, case.expected_outcome, transcript, diff, listing, judge_tools
+        grader_text, case.expected_outcome, transcript, diff, listing, judge_tools, baseline
     )
     command = build_judge_command(prompt, judge_model, judge_tools)
     judge_dir = Path(tempfile.mkdtemp(prefix="judge-", dir=run_dir))
@@ -574,12 +588,33 @@ def display_judge_command(grader: Path, model: str, judge_tools: bool) -> str:
     return shlex.join(command)
 
 
-def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: Path) -> Dict[str, Any]:
-    run_dir = output_dir / case.name / f"run-{run_number}"
+def is_kimi_specific_grader(grader: Path) -> bool:
+    return "kimi" in grader.read_text().lower()
+
+
+def skipped_baseline_grader(grader: Path) -> Dict[str, Any]:
+    return {
+        "id": grader.stem,
+        "pass": None,
+        "reason": "Not graded (Kimi-specific criterion does not apply to baseline)",
+        "skipped": True,
+    }
+
+
+def run_one(
+    case: Case,
+    run_number: int,
+    args: argparse.Namespace,
+    output_dir: Path,
+    baseline: bool = False,
+) -> Dict[str, Any]:
+    arm = "baseline" if baseline else "delegated"
+    run_name = f"baseline-run-{run_number}" if baseline else f"run-{run_number}"
+    run_dir = output_dir / case.name / run_name
     run_dir.mkdir(parents=True, exist_ok=False)
     # Outside the repo: a work dir nested in this checkout would make non-git cases
     # (followup-same-session) see the parent repo, and kimi_run would worktree it.
-    work_dir = Path(tempfile.mkdtemp(prefix=f"kimi-live-{case.name}-{run_number}-"))
+    work_dir = Path(tempfile.mkdtemp(prefix=f"kimi-live-{case.name}-{arm}-{run_number}-"))
     command: Optional[List[str]] = None
     git: Optional[List[str]] = None
     trace_events: List[Dict[str, Any]] = []
@@ -587,30 +622,41 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
     result: Dict[str, Any] = {
         "case": case.name,
         "run": run_number,
+        "arm": arm,
         "dry_run": args.dry_run,
         "work_dir": str(work_dir),
         "work_dir_kept": bool(args.keep),
-        "skill_source": str(SKILL_DIR),
+        "skill_source": None if baseline else str(SKILL_DIR),
         "skill_link": str(work_dir / ".claude" / "skills" / "kimi-subagent"),
-        "skill_trace_confirmed": None if args.dry_run else False,
+        "skill_trace_confirmed": None if args.dry_run or baseline else False,
         "hook_delivery": "append-system-prompt" if case.hook else None,
+        "baseline_system_note": BASELINE_SYSTEM_NOTE if baseline else None,
         "graders": [],
     }
     env = dict(os.environ)
     env["KIMI_USAGE_HOOK"] = "off"
 
-    print(f"\n[{case.name} run {run_number}] work dir: {work_dir}")
+    print(f"\n[{case.name} {arm} run {run_number}] work dir: {work_dir}")
     try:
-        git, use_repo = scaffold_case(case, work_dir, run_dir)
+        git, use_repo = scaffold_case(case, work_dir, run_dir, link_skill=not baseline)
         result["git_repo"] = use_repo
-        command = build_run_command(case, args.model)
+        command = build_run_command(case, args.model, baseline=baseline)
         result["command"] = command
-        result["skill_link_resolves_to"] = str((work_dir / ".claude" / "skills" / "kimi-subagent").resolve())
-        print(f"  repo skill: {result['skill_link']} -> {SKILL_DIR}")
+        if baseline:
+            result["skill_link_resolves_to"] = None
+            print("  repo skill: not linked (baseline)")
+        else:
+            result["skill_link_resolves_to"] = str(
+                (work_dir / ".claude" / "skills" / "kimi-subagent").resolve()
+            )
+            print(f"  repo skill: {result['skill_link']} -> {SKILL_DIR}")
         print(f"  git repo: {'yes' if use_repo else 'no (external snapshot metadata only)'}")
         if args.dry_run:
             print(f"  run: {shlex.join(command)}")
             for grader in case.graders:
+                if baseline and is_kimi_specific_grader(grader):
+                    print(f"  judge {grader.stem}: SKIP (Kimi-specific baseline criterion)")
+                    continue
                 print(
                     f"  judge {grader.stem}: "
                     f"{display_judge_command(grader, args.judge_model, args.judge_tools)}"
@@ -621,7 +667,10 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
             if trace_path.exists():
                 trace_events = read_jsonl(trace_path)
                 trace_text = trace_path.read_text(errors="replace")
-                result["skill_trace_confirmed"] = str(SKILL_DIR) in trace_text or result["skill_link"] in trace_text
+                if not baseline:
+                    result["skill_trace_confirmed"] = (
+                        str(SKILL_DIR) in trace_text or result["skill_link"] in trace_text
+                    )
             transcript = compact_transcript(trace_events)
             (run_dir / "transcript.txt").write_text(transcript + "\n")
             result["usage"], result["total_cost_usd"] = result_usage(trace_events)
@@ -636,12 +685,19 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
     }
 
     if args.dry_run:
-        result["graders"] = [
-            {"id": grader.stem, "pass": None, "reason": "Not graded (dry run)"}
-            for grader in case.graders
-        ]
+        for grader in case.graders:
+            if baseline and is_kimi_specific_grader(grader):
+                result["graders"].append(skipped_baseline_grader(grader))
+            else:
+                result["graders"].append(
+                    {"id": grader.stem, "pass": None, "reason": "Not graded (dry run)"}
+                )
     elif not result.get("error") or result.get("trace") is not None:
         for grader in case.graders:
+            if baseline and is_kimi_specific_grader(grader):
+                print(f"  skipping {grader.stem} (Kimi-specific baseline criterion)")
+                result["graders"].append(skipped_baseline_grader(grader))
+                continue
             print(f"  judging {grader.stem}")
             graded = grade_criterion(
                 grader,
@@ -654,24 +710,38 @@ def run_one(case: Case, run_number: int, args: argparse.Namespace, output_dir: P
                 env,
                 work_dir,
                 args.judge_tools,
+                baseline=baseline,
             )
             result["graders"].append(graded)
     else:
-        result["graders"] = [
-            {"id": grader.stem, "pass": False, "reason": f"Run failed: {result['error']}"}
-            for grader in case.graders
-        ]
+        for grader in case.graders:
+            if baseline and is_kimi_specific_grader(grader):
+                result["graders"].append(skipped_baseline_grader(grader))
+            else:
+                result["graders"].append(
+                    {
+                        "id": grader.stem,
+                        "pass": False,
+                        "reason": f"Run failed: {result['error']}",
+                    }
+                )
 
-    if not args.dry_run and not result["skill_trace_confirmed"]:
+    if not args.dry_run and not baseline and not result["skill_trace_confirmed"]:
         print(
             "  warning: neither the repo skill path nor its project-local link appears in trace.jsonl; "
             "inspect the trace to confirm skill loading",
             file=sys.stderr,
         )
+    applicable_graders = [
+        grader for grader in result["graders"] if not grader.get("skipped")
+    ]
+    expected_grader_count = sum(
+        not baseline or not is_kimi_specific_grader(grader) for grader in case.graders
+    )
     result["passed"] = None if args.dry_run else bool(
         not result.get("error")
-        and len(result["graders"]) == len(case.graders)
-        and all(grader["pass"] for grader in result["graders"])
+        and len(applicable_graders) == expected_grader_count
+        and all(grader["pass"] for grader in applicable_graders)
     )
     if not args.keep:
         shutil.rmtree(work_dir)
@@ -688,7 +758,14 @@ def token_total(usage: Dict[str, Any]) -> int:
 
 
 def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
-    headers = ["case", "run", "graders", "passed", "tokens", "cost USD"]
+    has_baseline = any(result.get("arm") == "baseline" for result in results)
+    headers = ["case"] + (["arm"] if has_baseline else []) + [
+        "run",
+        "graders",
+        "passed",
+        "tokens",
+        "cost USD",
+    ]
     rows: List[List[str]] = []
     passed = 0
     total = 0
@@ -711,28 +788,94 @@ def print_summary(results: List[Dict[str, Any]], dry_run: bool) -> None:
         if run_cost is not None:
             cost += run_cost
             have_cost = True
-        rows.append([
-            result["case"],
+        row = [result["case"]]
+        if has_baseline:
+            row.append(result.get("arm", "delegated"))
+        row.extend([
             str(result["run"]),
             grades,
             f"{run_passed}/{len(graded)}" if graded else "-",
             str(run_tokens) if usage else "-",
             f"{run_cost:.6f}" if run_cost is not None else "-",
         ])
-    rows.append(["TOTAL", "", "", f"{passed}/{total}" if total else "-", str(tokens) if tokens else "-", f"{cost:.6f}" if have_cost else "-"])
+        rows.append(row)
+    total_row = ["TOTAL"] + ([""] if has_baseline else []) + [
+        "",
+        "",
+        f"{passed}/{total}" if total else "-",
+        str(tokens) if tokens else "-",
+        f"{cost:.6f}" if have_cost else "-",
+    ]
+    rows.append(total_row)
     widths = [max(len(row[index]) for row in [headers] + rows) for index in range(len(headers))]
     print("\n" + " | ".join(headers[index].ljust(widths[index]) for index in range(len(headers))))
     print("-+-".join("-" * width for width in widths))
     for row in rows:
         print(" | ".join(row[index].ljust(widths[index]) for index in range(len(headers))))
+    if has_baseline:
+        print_baseline_comparison(results)
     if dry_run:
         print("\nDry run only: local scaffolding was performed; no Claude, judge, or Kimi calls were made.")
+
+
+def mean_tokens(results: List[Dict[str, Any]]) -> Optional[float]:
+    values = [token_total(result["usage"]) for result in results if result.get("usage")]
+    return sum(values) / len(values) if values else None
+
+
+def mean_cost(results: List[Dict[str, Any]]) -> Optional[float]:
+    values = [
+        float(result["total_cost_usd"])
+        for result in results
+        if result.get("total_cost_usd") is not None
+    ]
+    return sum(values) / len(values) if values else None
+
+
+def print_baseline_comparison(results: List[Dict[str, Any]]) -> None:
+    headers = [
+        "case",
+        "delegated tokens (mean)",
+        "baseline tokens (mean)",
+        "delegated cost USD (mean)",
+        "baseline cost USD (mean)",
+    ]
+    case_names = list(dict.fromkeys(result["case"] for result in results))
+    rows: List[List[str]] = []
+    for case_name in case_names + ["TOTAL"]:
+        case_results = [
+            result for result in results if case_name == "TOTAL" or result["case"] == case_name
+        ]
+        delegated = [result for result in case_results if result.get("arm") != "baseline"]
+        baseline = [result for result in case_results if result.get("arm") == "baseline"]
+        delegated_tokens = mean_tokens(delegated)
+        baseline_tokens = mean_tokens(baseline)
+        delegated_cost = mean_cost(delegated)
+        baseline_cost = mean_cost(baseline)
+        rows.append([
+            case_name,
+            f"{delegated_tokens:.1f}" if delegated_tokens is not None else "-",
+            f"{baseline_tokens:.1f}" if baseline_tokens is not None else "-",
+            f"{delegated_cost:.6f}" if delegated_cost is not None else "-",
+            f"{baseline_cost:.6f}" if baseline_cost is not None else "-",
+        ])
+    widths = [max(len(row[index]) for row in [headers] + rows) for index in range(len(headers))]
+    print("\nClaude usage by arm (mean over runs):")
+    print(" | ".join(headers[index].ljust(widths[index]) for index in range(len(headers))))
+    print("-+-".join("-" * width for width in widths))
+    for row in rows:
+        print(" | ".join(row[index].ljust(widths[index]) for index in range(len(headers))))
 
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cases", nargs="*", help="case names or glob patterns (default: all)")
     parser.add_argument("--runs", type=int, default=1, help="runs per case (default: 1)")
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="also run each case without the skill and compare mean Claude usage",
+    )
     parser.add_argument("--keep", action="store_true", help="keep work dirs after the run")
     parser.add_argument("--output-dir", type=Path, help="artifact directory")
     parser.add_argument("--judge-model", default="haiku", help="model for judging")
@@ -744,7 +887,42 @@ def make_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model", help="optional Claude model for the run under test")
     parser.add_argument("--dry-run", action="store_true", help="scaffold and print commands without calling Claude or Kimi")
+    parser.add_argument(
+        "--ignore-quota",
+        action="store_true",
+        help="start delegated runs even when kimi_quota.py reports Kimi's limit nearly used",
+    )
     return parser
+
+
+QUOTA_SCRIPT = SKILL_DIR / "scripts" / "kimi_quota.py"
+
+
+def kimi_quota_blocked() -> Optional[str]:
+    """Return a reason when Kimi's 5-hour or weekly limit is too far used for a delegated run.
+
+    A blocked limit would make the skill (correctly) refuse to delegate, and every Kimi
+    grader would fail for a reason unrelated to the skill. An unknown quota never blocks.
+    """
+    try:
+        done = subprocess.run(
+            [sys.executable, str(QUOTA_SCRIPT), "--max-5h", "85", "--max-7d", "95"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 3:
+        return None
+    try:
+        data = json.loads(done.stdout)
+    except ValueError:
+        return "Kimi quota nearly used"
+    parts = [
+        f"{name} {window.get('used_percent')}% used, resets in {window.get('resets_in')}"
+        for name, window in data.items()
+        if isinstance(window, dict) and "used_percent" in window
+    ]
+    return "Kimi quota nearly used: " + "; ".join(parts)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -776,7 +954,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     results: List[Dict[str, Any]] = []
     for case in cases:
         for run_number in range(1, args.runs + 1):
+            blocked = None if args.dry_run or args.ignore_quota else kimi_quota_blocked()
+            if blocked:
+                print(f"run_live.py: stopping before {case.name} run {run_number}: {blocked}. "
+                      "Re-run after the reset, or pass --ignore-quota.", file=sys.stderr)
+                break
             results.append(run_one(case, run_number, args, output_dir))
+            if args.baseline:
+                results.append(run_one(case, run_number, args, output_dir, baseline=True))
     print_summary(results, args.dry_run)
     if args.dry_run:
         return 0 if not any(result.get("error") for result in results) else 1

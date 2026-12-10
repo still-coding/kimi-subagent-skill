@@ -1,6 +1,6 @@
 ---
 name: kimi-subagent
-description: Delegate tasks to Kimi Code CLI (the local `kimi` executable, Moonshot AI's coding agent) and run it headless as a subagent, for coding, bug fixes, refactors, tests, code review, codebase exploration and research. Use this whenever the user mentions kimi, Kimi Code, K3 or Moonshot, or says "ask kimi", "have kimi do it", "delegate to kimi", "let kimi handle", or "get a second opinion from kimi". Also use it when the user wants a second model's independent review, wants work offloaded or done in parallel by another agent, or wants to save Claude tokens on bulk work, even if they don't name kimi. Also consult it, and offer delegation in one line, when a request is substantial self-contained work (a multi-file feature, a test suite, a refactor, a bulk edit, a broad codebase review) or when a hook reports that Claude plan usage is high.
+description: Delegate tasks to Kimi Code CLI (the local `kimi` executable, Moonshot AI's coding agent) and run it headless as a subagent, for coding, bug fixes, refactors, tests, code review, codebase exploration and research. Use this whenever the user mentions kimi, Kimi Code, K3 or Moonshot, or says "ask kimi", "have kimi do it", "delegate to kimi", "let kimi handle", or "get a second opinion from kimi". Also use it when the user wants a second model's independent review, wants work offloaded to Kimi or another model (not Claude's own subagents), or wants to save Claude tokens on bulk work, even if they don't name kimi. Also consult it when a hook reports that Claude plan usage is high or suggests offering Kimi.
 ---
 
 # Kimi as a subagent
@@ -8,13 +8,13 @@ description: Delegate tasks to Kimi Code CLI (the local `kimi` executable, Moons
 `kimi -p` runs Kimi Code CLI (v2.9+), a full coding agent with its own Read, Edit, Bash and web tools, headless on a single task. Kimi **starts cold**, with none of your context, so the brief decides the result. The point is that Kimi spends its tokens on the work while you spend yours on a short brief and a focused check.
 
 ```bash
-K=~/.claude/skills/kimi-subagent/scripts/kimi_run.py   # adjust if installed elsewhere
-python3 $K --mode read  --cwd <repo> -f brief.md                       # review/explore; Kimi cannot modify anything
-python3 $K --mode write --cwd <repo> -m k3.1-pro -e high -f brief.md   # changes go into an isolated git worktree
-python3 $K --session <session_id> -p "Also handle X."                  # follow-up: same context, same worktree
+S=~/.claude/skills/kimi-subagent/scripts   # adjust if installed elsewhere
+python3 "$S/kimi_run.py" --mode read  --cwd <repo> -f brief.md                       # review/explore; Kimi cannot modify anything
+python3 "$S/kimi_run.py" --mode write --cwd <repo> -m k3.1-pro -e high -f brief.md   # changes go into a fresh git worktree for review
+python3 "$S/kimi_run.py" --session <session_id> -p "Also handle X."                  # follow-up: same context, same worktree
 ```
 
-The script prints a compact summary: status, error, session id, tokens, tool counts, worktree, changed files, and Kimi's final answer. Logs go to `$TMPDIR/kimi-runs/…`. Most runs finish within a few minutes. **Run the script in the foreground** with the Bash `timeout` set to `600000`, so the summary is simply the command's output. Use `run_in_background: true` only for jobs you expect to take more than 10 minutes, or when you have other work to do meanwhile. Then wait for the completion notification. Never write `sleep`, `until` or `pgrep` loops, or `pkill`. They waste tokens, and `pgrep -f`/`pkill -f` patterns match their own shell. The script's default `--timeout` is 1800 s.
+The script prints a compact summary: status, error, session id, tokens, tool counts, worktree, changed files, and Kimi's final answer. Logs and write locks go to `${XDG_CACHE_HOME:-~/.cache}/kimi-subagent/runs/…` in private (0700) directories. Most runs finish within a few minutes. **Run the script in the foreground** with the Bash `timeout` set to `600000`, so the summary is simply the command's output. A run expected to take more than 10 minutes must use `run_in_background: true`; wait for its completion notification and do not start a second run while it is active. Never write `sleep`, `until` or `pgrep` loops, or `pkill`. They waste tokens, and `pgrep -f`/`pkill -f` patterns match their own shell. The script's default `--timeout` is 1800 s.
 
 ## Spend Claude tokens wisely
 
@@ -22,7 +22,7 @@ Delegating only saves tokens if you don't redo Kimi's work. In testing, a versio
 - **Brief from what you already know.** Don't read the codebase to write the brief. Kimi explores it itself, so point it at likely files, or just at the repo. Only look at something yourself if you need it to state the goal correctly.
 - **Don't preload.** This file is enough for a normal run. Open `--help`, `references/` or `config.toml` only when something fails.
 - **Make Kimi bring evidence.** Ask for the exact test command and its result, the smoke-test commands with their actual output, and its design decisions. Then you verify by checking that evidence, not by repeating the work.
-- **Verify cheaply.** Run the test suite once yourself and look at `git diff --stat`. Read only the risky hunks, such as core logic, data formats and security, and not every test or README line. If the user wants to review the change, give them the worktree path or the diff command instead of pasting the whole diff through your own context.
+- **Verify cheaply.** Run the test suite once yourself and look at the reported diffstat, or `git diff --stat <base_sha>`. Read only the risky hunks, such as core logic, data formats and security, and not every test or README line. If the user wants to review the change, give them the worktree path or the diff command instead of pasting the whole diff through your own context.
 - **For an independent check, let Kimi pay for it.** A second `--mode read` run can review the worktree diff against the brief.
 
 ## Writing the brief
@@ -30,7 +30,7 @@ Delegating only saves tokens if you don't redo Kimi's work. In testing, a versio
 Write for a capable contractor who can't ask you anything:
 1. **Goal**, and why it matters.
 2. **Where to look**: likely paths, commands, and facts you've already established. Point to files rather than pasting them in, and let Kimi explore the rest.
-3. **Constraints**: what not to touch, conventions, no new dependencies, and "do not commit" (so you can review first). Always include this standing constraint, word for word: *"Do not change `package.json` scripts, dependency sources (`file:`, tarballs, git URLs), `overrides`, lockfiles, `.npmrc`, build or CI configs, and do not add untracked folders, unless the task names them. If installing, building or testing fails, stop and report the blocker with the exact error. Do not work around it."* In past runs Kimi edited packaging files to get around a missing `node_modules`, and none of it was reported. The script prepends a line saying which dependencies are linked or that none are installed.
+3. **Constraints**: what not to touch, conventions, no new dependencies, and "do not commit" (so you can review first). Always include this standing constraint, word for word: *"Do not change package manifests and lockfiles (`package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`, `go.mod`…), dependency sources, build/CI configs, and do not add untracked folders, unless the task names them. If installing, building or testing fails, stop and report the blocker with the exact error. Do not work around it."* In past runs Kimi edited packaging files to get around a missing `node_modules`, and none of it was reported. The script prepends a line saying which dependencies are linked and read-only, or that none are installed.
 4. **Done means**: the tests or commands that must pass. Kimi runs them itself.
 5. **Report format**: files changed with a reason for each, the exact verification commands with their output (tests and smoke checks), design decisions, and the assumptions made. Reviews should cite `path:line`.
 6. "You're headless: don't ask questions, make reasonable assumptions and list them."
@@ -51,12 +51,12 @@ Don't offer for questions, small fixes (under ~50 lines, one or two files), work
 
 ## Check Kimi's limits first
 
-Kimi's plan has its own 5-hour, weekly and monthly limits, and a task that hits one fails partway. Before a **large** delegation (a feature, refactor, broad review), run `python3 scripts/kimi_quota.py --max-5h 90 --max-7d 95` (cached for 60 s; skip it for small tasks).
+Kimi's plan has its own 5-hour, weekly and monthly limits, and a task that hits one fails partway. Before a **large** delegation (a feature, refactor, broad review), run `python3 "$S/kimi_quota.py" --max-5h 90 --max-7d 95` (cached for 60 s; skip it for small tasks).
 - Exit 0 with `status: ok`: go ahead.
 - Exit 3: a limit is nearly used. Tell the user which one and when it resets (`resets_in`), then do the work yourself or wait, as they prefer. Don't delegate anyway.
 - `status: unknown` (no login, a rejected refresh, endpoint unavailable; an expired token is renewed automatically): the check is experimental, so say nothing and delegate. Don't retry it.
 
-If `kimi_run.py` returns `status: quota_exhausted`, the limit was hit mid-run. Don't retry. Run `kimi_quota.py --refresh` for the reset time, then offer to continue yourself or resume with `--session <id>` after the reset. Any partial work is in the worktree.
+If `kimi_run.py` returns `status: quota_exhausted`, the limit was hit mid-run. Don't retry. Run `python3 "$S/kimi_quota.py" --refresh` for the reset time, then offer to continue yourself or resume with `--session <id>` after the reset. Any partial work is in the worktree.
 
 ## Model and effort
 
@@ -74,17 +74,17 @@ Access depends on the user's plan. The `*-highspeed` models are often refused (`
 
 ## Safety
 
-`kimi -p` **auto-approves every edit and command**, so isolation comes from the script:
-- `--mode read` (the default) uses a Kimi agent profile without Write, Edit or Bash. Kimi can't run commands in this mode, so put any command output it needs into the brief.
-- `--mode write` runs in a fresh git worktree that starts at HEAD. **Uncommitted and untracked changes in the checkout are not in it**: ask whether you may commit them first, or describe them in the brief. Already-installed gitignored dependency dirs are shared by symlink by default; Kimi must not modify their packages. Outside a git repo the script refuses. Ask the user, then `git init` or use `--in-place`, which needs explicit consent.
+`kimi -p` **auto-approves every edit and command**, so isolation comes from the script. A worktree is change tracking, **not a sandbox**: commands can still affect the main checkout, shared Git metadata, credentials, and anything else the user can access.
+- `--mode read` (the default) uses a Kimi agent profile with an allowlist containing only Read, Glob, Grep, ReadMediaFile, TodoList, WebSearch, FetchURL and the read-only explore subagent. Kimi cannot modify files or run commands in this mode, but it can browse the web. Put any local command output it needs into the brief.
+- `--mode write` runs in a fresh git worktree that starts at HEAD. **Uncommitted and untracked changes in the checkout are not in it**: ask whether you may commit them first, or describe them in the brief. Already-installed gitignored dependency dirs are shared by symlink and read-only; Kimi must not modify their packages. The runner fingerprints shared dependencies, Git hooks and local Git config before and after the run; landing any detected change requires `--force` after review. Outside a git repo the script refuses. Ask the user, then `git init` and make a first commit, or use `--in-place`, which needs explicit consent.
 - Claude skills, including this one, are hidden from Kimi by default (`--kimi-skills` turns them back on).
 
 ## After Kimi finishes
 
 1. Check `status` and `error`. Errors usually explain themselves: auth, quota (`quota_exhausted`, see above), or a model the plan doesn't include.
-2. For writes, run the tests in the worktree, check `git diff --stat`, and read only the hunks that matter (see above). Always also check the packaging and config files (`git diff package.json`, lockfiles, `.npmrc`, `*.config.*`, CI files) and `git status --short` for untracked folders, even when you skip the rest; `kimi_land.py` lists them too. If dependencies matter, use the linked dirs and build the way CI does without modifying the shared packages.
+2. For writes, run the tests in the worktree, check `git diff --stat <base_sha>`, and read only the hunks that matter (see above). Always also check the packaging and config files (`git diff <base_sha> -- package.json`, lockfiles, `.npmrc`, `*.config.*`, CI files) and `git status --short` for untracked folders, even when you skip the rest; `kimi_land.py` lists them too. If dependencies matter, use the linked dirs and build the way CI does without modifying the shared packages.
 3. If Kimi's result needs any change, resume with `--session <id>` and name the problem. Don't edit the worktree yourself (no Edit, Write or `sed`), even for a one-line fix. The work is meant to be Kimi's, and Kimi's report then stays accurate. Edit by hand only if the user asks you to, or if Kimi fails twice on the same point, and then say so.
-4. When the user wants the change applied, and only after any review they asked for, run `python3 scripts/kimi_land.py <worktree>`. It applies the change uncommitted, leaves out junk such as `__pycache__`, lists any packaging or config changes first, and removes the worktree. It refuses a run that didn't end with `status: ok` (quota, error, timeout) unless you pass `--force`, so review that worktree yourself first and tell the user what's missing. `--check` tests whether the patch applies cleanly, and `--discard` drops the worktree without applying it.
+4. When the user wants the change applied, and only after any review they asked for, run `python3 "$S/kimi_land.py" <worktree>`. It diffs against the run's `base_sha` (so commits inside the worktree are included), applies the change uncommitted, leaves out junk such as `__pycache__`, lists any packaging or config changes first, and removes the worktree. It refuses a missing, running, interrupted or otherwise unfinished status unless you pass `--force`, and also refuses detected Git metadata/hook or shared dependency changes without `--force`; review those changes and tell the user what's missing. It refuses to overwrite uncommitted tracked changes to touched files in the main checkout. `--check` tests whether the patch applies cleanly, `--3way` enables Git's three-way fallback after HEAD moves, and `--discard` drops the worktree without applying it.
 5. Report what Kimi did, what you verified, and the session id (`kimi -r <id>` opens it).
 
 Read `references/workflow.md` for merging a worktree, parallel runs and troubleshooting, and `references/kimi-cli.md` for raw CLI flags, the stream-json format, config and sessions.

@@ -5,7 +5,8 @@
 #   ./install.sh --project <repo>    install into <repo>/.claude/skills
 #   ./install.sh --usage-hook        also add the usage status line + prompt hook to ~/.claude/settings.json
 #   ./install.sh --remove-usage-hook remove them again (and nothing else)
-#   ./install.sh --auto-update [URL] clone a self-updating install and register its SessionStart hook
+#   ./install.sh --auto-update [URL] clone a signed-tag install and register its SessionStart hook
+#   ./install.sh --signer <line|file> pin SSH allowed_signers for --auto-update
 #   ./install.sh --remove-auto-update remove only the auto-update SessionStart hook
 #   ./install.sh --force             replace an existing skill installation
 set -euo pipefail
@@ -16,6 +17,7 @@ MODE=link
 USAGE=
 UPDATE=
 UPDATE_URL=
+SIGNER=
 FORCE=
 
 while [ $# -gt 0 ]; do
@@ -31,9 +33,10 @@ while [ $# -gt 0 ]; do
         UPDATE_URL="$1"
       fi
       ;;
+    --signer) shift; SIGNER="${1:?--signer needs an allowed_signers line or file}" ;;
     --remove-auto-update) UPDATE=uninstall ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -54,6 +57,34 @@ fi
 if [ "$UPDATE" = install ]; then
   REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
   CLONE="${XDG_DATA_HOME:-$HOME/.local/share}/kimi-subagent-skill"
+  SIGNERS="${XDG_CONFIG_HOME:-$HOME/.config}/kimi-subagent/allowed_signers"
+  TRUSTED_DEFAULT=
+  if [ -n "$SIGNER" ]; then
+    mkdir -p "$(dirname "$SIGNERS")"
+    SIGNERS_TMP="$SIGNERS.tmp.$$"
+    if [ -f "$SIGNER" ]; then
+      cp "$SIGNER" "$SIGNERS_TMP"
+    else
+      printf '%s\n' "$SIGNER" > "$SIGNERS_TMP"
+    fi
+    mv "$SIGNERS_TMP" "$SIGNERS"
+  elif [ ! -f "$SIGNERS" ]; then
+    DEFAULT_SIGNERS="$REPO_ROOT/ALLOWED_SIGNERS"
+    if [ -f "$DEFAULT_SIGNERS" ]; then
+      mkdir -p "$(dirname "$SIGNERS")"
+      cp "$DEFAULT_SIGNERS" "$SIGNERS"
+      TRUSTED_DEFAULT=1
+    fi
+  fi
+  if [ ! -f "$SIGNERS" ] || ! grep -qE '^[[:space:]]*[^#[:space:]]' "$SIGNERS"; then
+    echo "error: no trusted signer: pass --signer or fill ALLOWED_SIGNERS" >&2
+    exit 1
+  fi
+  if [ "$TRUSTED_DEFAULT" = 1 ]; then
+    echo "Trusted signer(s) on first use; pinned at $SIGNERS:"
+    while IFS= read -r line; do printf '  %s\n' "$line"; done < "$SIGNERS"
+  fi
+
   if [ -z "$UPDATE_URL" ]; then
     UPDATE_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
   fi
@@ -68,16 +99,33 @@ if [ "$UPDATE" = install ]; then
     echo "auto-update clone already exists: $CLONE"
   else
     mkdir -p "$(dirname "$CLONE")"
-    git clone "$UPDATE_URL" "$CLONE"
+    git clone --no-checkout "$UPDATE_URL" "$CLONE"
+    touch "$CLONE/.kimi-skill-auto-update"
   fi
-  touch "$CLONE/.kimi-skill-auto-update"
   EXCLUDE="$CLONE/.git/info/exclude"
   mkdir -p "$(dirname "$EXCLUDE")"
   grep -qxF '.kimi-skill-auto-update' "$EXCLUDE" 2>/dev/null || \
     printf '\n.kimi-skill-auto-update\n' >> "$EXCLUDE"
+
+  SELECTED_TAG=
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    if git -C "$CLONE" -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-tag "$tag" >/dev/null 2>&1; then
+      SELECTED_TAG="$tag"
+      break
+    fi
+    echo "skipping unsigned or unverifiable tag: $tag" >&2
+  done < <(git -C "$CLONE" tag --list 'v*' --sort=-version:refname)
+  if [ -z "$SELECTED_TAG" ]; then
+    echo "error: no verified v* tag found; refusing to install an unverified checkout" >&2
+    exit 1
+  fi
+  git -C "$CLONE" checkout --quiet --detach "refs/tags/$SELECTED_TAG"
+  echo "checked out verified tag: $SELECTED_TAG"
+
   SRC="$CLONE/kimi-subagent"
   if [ ! -d "$SRC" ]; then
-    echo "error: $UPDATE_URL does not contain kimi-subagent/" >&2
+    echo "error: verified tag $SELECTED_TAG does not contain kimi-subagent/" >&2
     exit 1
   fi
   MODE=link
@@ -121,7 +169,7 @@ if [ "$MODE" = link ]; then
   echo "linked $DEST -> $SRC"
 else
   mkdir -p "$DEST"
-  (cd "$SRC" && tar --exclude=evals -cf - .) | (cd "$DEST" && tar -xf -)
+  (cd "$SRC" && tar --exclude=evals --exclude=evals-live -cf - .) | (cd "$DEST" && tar -xf -)
   echo "copied skill to $DEST"
 fi
 chmod +x "$SRC/scripts/kimi_run.py" 2>/dev/null || true
