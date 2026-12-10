@@ -1,3 +1,2 @@
-# SSH allowed_signers format: one trusted principal and public key per line, for example:
-# releases@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... release-key
-# Replace this comment-only file with the maintainer's actual public key before signing tags.
+# Release signer for kimi-subagent auto-update (ssh allowed_signers format)
+54986885+still-coding@users.noreply.github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdx2/5NmkG7LhKr3Kp2NTmY+tWgGXfolFfKkW6YpOAV kimi-skill-release
