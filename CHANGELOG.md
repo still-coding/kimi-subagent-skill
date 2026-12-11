@@ -7,6 +7,8 @@ features, and a patch version for fixes. Each release is a signed `vX.Y.Z` tag w
 
 ## Unreleased
 
+## 1.0.2 - 2026-12-11
+
 ### Security
 - Auto-update installation and updates now reject renamed or non-commit tag objects, enforce semantic-version
   rollback protection, verify the current tag at `HEAD`, and check tagged `kimi-subagent/VERSION` values.
