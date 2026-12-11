@@ -239,6 +239,24 @@ class SelfUpdateTests(unittest.TestCase):
         self.assertFalse(expected.exists())
         self.assertEqual(self.log_text(), "")
 
+    def test_force_ignores_recent_check_and_prints_result(self):
+        expected, tag = self.commit_upstream()
+        stamp = self.home / ".cache" / "kimi-subagent" / "last-update-check"
+        stamp.parent.mkdir(parents=True)
+        stamp.touch()
+        completed = subprocess.run(
+            [sys.executable, str(self.clone / "kimi-subagent" / "scripts" / "self_update.py"), "--force"],
+            cwd=self.base,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertTrue(expected.is_file())
+        self.assert_current_tag(tag)
+        self.assertIn("v1.0.0..v1.0.1", completed.stdout)
+
     def install_env(self, name):
         env = dict(self.env)
         env["XDG_CONFIG_HOME"] = str(self.base / f"{name}-config")

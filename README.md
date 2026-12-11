@@ -93,12 +93,12 @@ To rotate signing keys, re-run `./install.sh --auto-update --signer <new>` with 
 
 At session start, the hook exits immediately when disabled, when no auto-update marker is present, or when the last check was under **6 hours** ago. Otherwise it starts a detached update: it fetches tags and selects the newest verified `v*` tag newer than the current one. Only a clean clone is checked out, at the verified tag's commit; dirty checkouts are left alone. Updates take effect at the next session start. Development checkouts have no marker and are never fetched.
 
-Each update attempt logs to `~/.cache/kimi-subagent/update.log`, including the old and new tag range or any skipped tag. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out.
+Each update attempt logs to `~/.cache/kimi-subagent/update.log`, including the old and new tag range or any skipped tag. Set `KIMI_SKILL_AUTO_UPDATE=off` to opt out. Checks run at most every 6 hours; to check right away, run `python3 ~/.claude/skills/kimi-subagent/scripts/self_update.py --force`, which prints the result.
 
 ## Versions and releases
 
 ```bash
-python3 ~/.claude/skills/kimi-subagent/scripts/skill_version.py         # kimi-subagent 1.0.1 (auto-update) <path>
+python3 ~/.claude/skills/kimi-subagent/scripts/skill_version.py         # kimi-subagent 1.0.2 (auto-update) <path>
 python3 ~/.claude/skills/kimi-subagent/scripts/skill_version.py --json  # plus git state and the last update
 ```
 

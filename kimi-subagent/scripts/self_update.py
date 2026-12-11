@@ -282,7 +282,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--now", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="check for a newer signed release now, ignoring the 6-hour interval, and print the result",
+    )
     args = parser.parse_args(argv)
+
+    if args.force:
+        repo = repository_root()
+        if not (repo / MARKER).is_file():
+            print("not an auto-update install; nothing to do", file=sys.stderr)
+            return 1
+        write_stamp()
+        update(repo)
+        log_file = cache_dir() / "update.log"
+        lines = log_file.read_text().splitlines() if log_file.exists() else []
+        print(lines[-1] if lines else "no result logged")
+        return 0
 
     if args.child:
         try:
