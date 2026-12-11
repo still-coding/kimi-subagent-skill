@@ -7,6 +7,8 @@ features, and a patch version for fixes. Each release is a signed `vX.Y.Z` tag w
 
 ## Unreleased
 
+## 1.0.3 - 2026-12-11
+
 ### Added
 - `self_update.py --force` checks for a newer signed release right away, ignoring the 6-hour interval, and prints
   the result. The SessionStart hook's `--now` stays throttled.
